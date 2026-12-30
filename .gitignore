@@ -2,6 +2,7 @@
 /bin_default
 /bin_tuned
 /blueblood
+/cabi_test
 /libblueblood.so
 /libblueblood.dylib
 /blueblood.h

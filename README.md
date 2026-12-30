@@ -13,7 +13,7 @@
 
 **Build on Telegram at native speed, and test the whole client without an account.**
 
-Blueblood is a typed Telegram client and a modular core for MTProto 2.0, the encrypted protocol Telegram apps speak. It's written in [Blood](https://github.com/anomalyco/blood). Use the full client, pick up individual modules, or call the key exchange and packet encryption from another language through a C library.
+Blueblood is a typed Telegram client and a modular core for MTProto 2.0, the encrypted protocol Telegram apps speak. It's written in [Blood](https://github.com/anomalyco/blood). Use the full client in Blood, pick up individual modules, or embed the sans-I/O protocol engine from another language through a C shared library.
 
 [Why it exists](#between-telethon-and-grammers) · [Offline testing](#a-telegram-that-fits-on-localhost) · [Use it your way](#take-the-client-or-just-the-crypto) · [How it works](#how-it-works) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart)
 
@@ -33,7 +33,7 @@ We chose Blood over Rust for that iteration pace. It's a design goal, and the be
 
 ## A Telegram that fits on localhost
 
-Testing a Telegram client usually means a phone number, a login code and a flood wait when you retry too often. Blueblood's 130 tests need none of that. They bring their own Telegram: three mock data centers listening on `127.0.0.1`, with the real client talking to them over real TCP sockets.
+Testing a Telegram client usually means a phone number, a login code and a flood wait when you retry too often. Blueblood's 133 tests need none of that. They bring their own Telegram: three mock data centers listening on `127.0.0.1`, with the real client talking to them over real TCP sockets.
 
 <p>
 <picture>
@@ -58,25 +58,67 @@ The mock servers read and write packets with a separate reference implementation
 |---|---|---|
 | A Telegram client in Blood | [`with_client`](src/client.blood) | Login, dialogs, messages, files and updates, with the network running on its own task |
 | Your own client in Blood | [src/auth.blood](src/auth.blood), [src/mtp.blood](src/mtp.blood), [src/transport.blood](src/transport.blood) | A protocol core that takes bytes and returns bytes, so you own the sockets and the retries |
-| MTProto crypto in an app you already have | `libblueblood.so` and `blueblood.h` | 12 C functions for the key exchange, key handles, packet encryption and the math underneath |
+| MTProto sans-I/O engine in an app you already have | `libblueblood.so`, `blueblood.h`, and [include/blueblood_abi.h](include/blueblood_abi.h) | 31 C functions for key exchange, sealed key persistence, Abridged/Intermediate/Full/Obfuscated framing, and the encrypted session state machine |
 
 ### From C, or anything that can call C
 
-You don't have to rewrite your app in Blood. Build the self-contained shared library and its generated header once, then link them from C, Rust, Go, Zig, Swift or Python. AWS-LC is statically linked with symbol prefixes (`anomaly_awslc_*`), so `libblueblood.so` (or `.dylib`) has no system OpenSSL dependency and won't collide with a host app's crypto library. Changes to your app don't rebuild Blueblood. CI compiles and runs a small C program against the library on every push to `main`.
+You don't have to rewrite your app in Blood. Build the self-contained shared library and its generated header once, include [include/blueblood_abi.h](include/blueblood_abi.h), and link from C, C++, Rust, Go, Zig, Swift, Kotlin, or Python. Your host app keeps its own sockets and event loop and passes raw bytes in and out of `libblueblood`. AWS-LC is statically linked with symbol prefixes (`anomaly_awslc_*`), so `libblueblood.so` (or `.dylib`) has no system OpenSSL dependency and won't collide with a host app's crypto library. Changes to your app don't rebuild Blueblood. CI compiles and runs [tests/cabi_test.c](tests/cabi_test.c) against the shared library on Linux x86-64 and macOS arm64.
 
 ```c
-#include "blueblood.h"
+#include "blueblood_abi.h"
 
-blood_thread_enter();                              // on each thread, before its first call
-uint64_t key = blueblood_key_new(auth_key, 256);   // 0 means it failed
-int32_t ok = blueblood_seal(key, blueblood_Direction_ClientToServer,
-                            body, body_len,        // padded packet body, encrypted in place
-                            msg_key, 16);          // 1 means success
-blueblood_key_free(key);                           // wipes the key
+blood_thread_enter();                                       // once per foreign thread
+
+// Key exchange, raw import, or sealed 292-byte import (export/import never expose raw keys to callers)
+uint64_t key = blueblood_key_new(auth_key, 256);            // or blueblood_auth_finish / key_import
+uint64_t transport = 0, session = 0;
+if (key != 0 &&
+    blueblood_transport_new(BB_TRANSPORT_INTERMEDIATE, BB_TRANSPORT_FLAG_OBFUSCATED, 0, &transport) == BB_OK &&
+    blueblood_session_new(key, salt, time_offset_s, &session) == BB_OK) {
+
+    // Pack an encrypted TL request and wrap it in an obfuscated frame (first pack emits the 64B preamble)
+    uint64_t pkt_len = 0, wire_len = 0, req_id = 0;
+    int32_t rc = blueblood_session_pack_request(session, 0, tl_body, tl_len, pkt_buf, pkt_cap, &pkt_len, &req_id);
+    if (rc == BB_E_SMALL_BUF) { /* grow pkt_buf to pkt_len and retry cleanly; no state changed */ }
+    if (rc == BB_OK &&
+        blueblood_transport_pack(transport, pkt_buf, pkt_len, wire_buf, wire_cap, &wire_len) == BB_OK) {
+        // send(sock, wire_buf, wire_len) ...
+    }
+
+    // Feed socket bytes (retaining any tail on BB_DRAIN), grow buffers on BB_E_SMALL_BUF, and drain events
+    size_t rx_off = 0;
+    while (rx_off < rx_len) {
+        uint64_t consumed = 0, frame_len = 0;
+        int32_t server_status = 0;
+        int32_t frc = blueblood_transport_feed(transport, rx_bytes + rx_off, rx_len - rx_off, &consumed);
+        if (frc != BB_OK && frc != BB_DRAIN) break;
+        rx_off += (size_t)consumed;
+        for (;;) {
+            int32_t nrc = blueblood_transport_next_frame(transport, frame_buf, frame_cap, &frame_len, &server_status);
+            if (nrc == BB_E_SMALL_BUF) { /* grow frame_buf to frame_len and continue; frame is preserved */ break; }
+            if (nrc != BB_OK) break;                        // BB_EMPTY, BB_E_TRANSPORT (server_status), or error
+            int32_t rrc = blueblood_session_receive(session, 0, frame_buf, frame_len);
+            if (rrc == BB_E_LIMIT) { /* drain events / flush acks and retry frame_buf */ break; }
+            if (rrc != BB_OK) continue;                     // e.g. BB_E_STALE; drop and continue
+            blueblood_SessionEventInfo ev;
+            for (;;) {
+                int32_t erc = blueblood_session_next_event(session, &ev, ev_buf, ev_cap);
+                if (erc == BB_E_SMALL_BUF) { /* grow ev_buf to ev.payload_len and continue */ break; }
+                if (erc != BB_OK) break;
+                // Handle BB_EVENT_RESULT, BB_EVENT_RPC_ERROR, BB_EVENT_RESEND, BB_EVENT_MESSAGE, ...
+            }
+        }
+        if (frc == BB_DRAIN && consumed == 0) break;        // caller must grow buffers/drain before retrying
+    }
+}
+
+if (session != 0) blueblood_session_free(session);          // session owns its own cloned key
+if (transport != 0) blueblood_transport_free(transport);
+if (key != 0) blueblood_key_free(key);
 blood_thread_leave();
 ```
 
-The library covers the handshake and packet encryption. Sessions, framing, message codecs and the client itself are only available from Blood today. The status codes and calling rules are at the top of [src/cabi.blood](src/cabi.blood).
+Key export, transport, and session calls use caller-owned buffers (no cross-allocator `free`) and return `BB_E_SMALL_BUF` (`-7`) with the required length without mutating session, counter, or stream state, so callers can grow a buffer and retry cleanly. Legacy handshake calls (`blueblood_auth_new` and `blueblood_auth_step`) require at least `BB_AUTH_REQUEST_CAP` (512) bytes. Message codecs and the full background `Client` stay in Blood; status codes and event layouts live in [include/blueblood_abi.h](include/blueblood_abi.h) and [src/cabi.blood](src/cabi.blood).
 
 ### From Blood
 
@@ -192,7 +234,7 @@ On supported x86-64 CPUs, Blueblood selects its own AES-NI implementation of AES
 | [src/client.blood](src/client.blood) | `with_client` and the typed calls |
 | [tests/mock_dc_tests.blood](tests/mock_dc_tests.blood) and [tests/e2e_tests.blood](tests/e2e_tests.blood) | The scripted data centers and the end-to-end tests that use them |
 | [src/probe.blood](src/probe.blood) | Optional live checks against Telegram's test servers |
-| [src/cabi.blood](src/cabi.blood) | C entry points for the key exchange, modular exponentiation and packet operations |
+| [src/cabi.blood](src/cabi.blood) and [include/blueblood_abi.h](include/blueblood_abi.h) | Sans-I/O C-ABI for key exchange, sealed key persistence, transport framing, and encrypted sessions |
 
 </details>
 

@@ -160,6 +160,10 @@ pub fn EncryptedMtp.in_flight(m: EncryptedMtp, id: u64) -> bool {
     m.state.flights.contains(id)
 }
 
+pub fn EncryptedMtp.in_flight_count(m: EncryptedMtp) -> u64 {
+    m.state.flights.len()
+}
+
 /// Stops waiting for `id`, so a late result is dropped. Returns whether it was in flight.
 /// The server may still run the request, and can still reject its packet.
 pub fn EncryptedMtp.forget_request(mut m: EncryptedMtp, id: u64) -> bool {
@@ -235,9 +239,8 @@ priv fn EncryptedMtp.request_id(m: EncryptedMtp, now: i64) -> u64 fails { Sessio
     }
 }
 
-/// Returns the inner RPC ID, even when the wire envelope is a container.
-pub fn EncryptedMtp.pack_request(mut m: EncryptedMtp, body: [u8], mut out: std.bytes.Bytes) -> u64
-    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+/// Shared request body and session limit validation used by both preflight and `pack_request_at`.
+priv fn mtp_validate_request(m: EncryptedMtp, body: [u8]) -> (u32, Option<i64>) fails { SessionError } {
     if body.len() < 4 || body.len() % 4 != 0 || body.len() > DEFAULT_MAX_PAYLOAD - 1080 { fail .InvalidBodyLength }
     let cid = read_u32_le(body, 0)
     if cid == CID_MSG_CONTAINER || cid == CID_MSGS_ACK || cid == CID_GZIP_PACKED || cid == CID_MSG_COPY {
@@ -249,7 +252,53 @@ pub fn EncryptedMtp.pack_request(mut m: EncryptedMtp, body: [u8], mut out: std.b
         if body.len() != size { fail .InvalidBodyLength }
         .Some(read_i64_le(body, 4))
     } else { .None }
-    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    (cid, ping)
+}
+
+/// Validates `body` and returns the worst-case encrypted wire packet length (including up to
+/// 1024 bytes of random padding and any piggybacked ACK container) without mutating session state.
+priv fn mtp_preflight_pack_request(m: EncryptedMtp, body: [u8], wall_ns: i64) -> u64
+    fails { SessionError, ServiceError } {
+    let _ = mtp_validate_request(m, body)?
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
+    let _ = m.request_id(now)?
+    let wire_body_len = if m.state.acks.is_empty() {
+        body.len()
+    } else {
+        let ack_len = 12 + 8 * m.state.acks.len()
+        let container_len = 40 + body.len() + ack_len
+        if container_len > DEFAULT_MAX_PAYLOAD - 1080 { fail .AckQueueFull }
+        container_len
+    }
+    1080 + wire_body_len
+}
+
+/// Validates session counters and returns the worst-case wire length for `flush_acks_at`.
+priv fn mtp_preflight_flush_acks(m: EncryptedMtp, wall_ns: i64) -> u64 fails { SessionError } {
+    if m.state.acks.is_empty() { return 0 }
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
+    let _ = m.request_id(now)?
+    1080 + 12 + 8 * m.state.acks.len()
+}
+
+/// Validates session counters and returns the worst-case wire length for `pack_pong_at`.
+priv fn mtp_preflight_pack_pong(m: EncryptedMtp, wall_ns: i64) -> u64 fails { SessionError } {
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
+    let _ = m.request_id(now)?
+    1080 + 20
+}
+
+/// Returns the inner RPC ID, even when the wire envelope is a container.
+pub fn EncryptedMtp.pack_request(mut m: EncryptedMtp, body: [u8], mut out: std.bytes.Bytes) -> u64
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    m.pack_request_at(body, std.sys.Clock.wall().ns, mut out)?
+}
+
+/// Like `pack_request`, with an explicit Unix wall-clock timestamp in nanoseconds (before offset).
+pub fn EncryptedMtp.pack_request_at(mut m: EncryptedMtp, body: [u8], wall_ns: i64, mut out: std.bytes.Bytes) -> u64
+    needs { LibCrypto, std.sys.Random } fails { CryptoError, SessionError, std.os.Errno } {
+    let (cid, ping) = mtp_validate_request(m, body)?
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
     let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
     let id = m.request_id(now)?
     let content = ping.is_none()
@@ -290,8 +339,14 @@ priv fn EncryptedMtp.ack_body(m: EncryptedMtp) -> std.bytes.Bytes {
 /// Flush acknowledgements when the caller has no outgoing RPC to piggyback on.
 pub fn EncryptedMtp.flush_acks(mut m: EncryptedMtp, mut out: std.bytes.Bytes) -> bool
     needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    m.flush_acks_at(std.sys.Clock.wall().ns, mut out)?
+}
+
+/// Like `flush_acks`, with an explicit Unix wall-clock timestamp in nanoseconds (before offset).
+pub fn EncryptedMtp.flush_acks_at(mut m: EncryptedMtp, wall_ns: i64, mut out: std.bytes.Bytes) -> bool
+    needs { LibCrypto, std.sys.Random } fails { CryptoError, SessionError, std.os.Errno } {
     if m.state.acks.is_empty() { return false }
-    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
     let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
     let ack = m.ack_body()
     let id = m.request_id(now)?
@@ -313,11 +368,16 @@ pub fn EncryptedMtp.ping_delay_disconnect(mut m: EncryptedMtp, ping_id: i64, del
 
 pub fn EncryptedMtp.pack_pong(mut m: EncryptedMtp, server_id: u64, ping_id: i64, mut out: std.bytes.Bytes)
     needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    m.pack_pong_at(server_id, ping_id, std.sys.Clock.wall().ns, mut out)?
+}
+
+pub fn EncryptedMtp.pack_pong_at(mut m: EncryptedMtp, server_id: u64, ping_id: i64, wall_ns: i64, mut out: std.bytes.Bytes)
+    needs { LibCrypto, std.sys.Random } fails { CryptoError, SessionError, std.os.Errno } {
     let body = std.bytes.Bytes.new()
     body.push_u32_le(CID_PONG)
     body.push_u64_le(server_id)
     body.push_u64_le(ping_id.to_u64())
-    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    let now = wall_ns.saturating_add(m.clock_offset_ns)
     let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
     let id = m.request_id(now)?
     let seq = (m.sent_content * 2).to_i32()
@@ -525,11 +585,17 @@ pub enum ServiceError {
     AckQueueFull,
 }
 
+priv struct RawRpcError {
+    priv code: i32
+    priv message: str
+}
+
 /// Staged state is bounded and stores only request metadata. No nested failure
 /// can consume an RPC, change the clock or advance the replay window.
 priv struct Incoming {
     priv state: SessionState
     priv events: Vec<SessionEvent>
+    priv raw_errors: Vec<RawRpcError>
     priv salt: i64
     priv offset: i64
     priv last_id: u64
@@ -668,6 +734,7 @@ priv fn Incoming.dispatch(mut b: Incoming, id: u64, seq: i32, body: [u8], nested
             let code = c.read_i32(body)?
             let message = c.read_str(body)?
             c.expect_eof(body)?
+            b.raw_errors.push(RawRpcError { code: code, message: message.clone() })
             b.events.push(.Error { request_id: req, error: RpcError.parse(code, move message) })
         } else {
             if f.ping.is_some() || f.salts || cid == CID_RPC_RESULT { fail .InvalidReference }
@@ -734,13 +801,43 @@ priv fn Incoming.dispatch(mut b: Incoming, id: u64, seq: i32, body: [u8], nested
     c.expect_eof(body)?
 }
 
+priv fn session_event_payload_bytes(ev: SessionEvent, raw_errors: [RawRpcError], raw_idx: u64) -> (u64, u64) {
+    match ev {
+        .Result { body, .. } => (body.len(), raw_idx)
+        .Error { .. } => {
+            let n = if raw_idx < raw_errors.len() { raw_errors[raw_idx].message.len() } else { 0 }
+            (n, raw_idx + 1)
+        }
+        .Acknowledged { ids } => (ids.len() * 8, raw_idx)
+        .FutureSalts { salts, .. } => (salts.len() * 16, raw_idx)
+        .Message { body, .. } => (body.len(), raw_idx)
+        .Resend { .. } | .BadMessage { .. } | .NewSession { .. } | .Ping { .. } | .Pong { .. } => (0, raw_idx)
+    }
+}
+
 /// Authenticate once, validate the entire batch, then publish events in wire order.
 pub fn EncryptedMtp.receive(mut m: EncryptedMtp, mut packet: [u8]) -> Vec<SessionEvent>
     needs { LibCrypto, std.sys.Clock } fails { CryptoError, SessionError, ServiceError, TlError } {
+    let .Some((events, _raw)) = mtp_receive_detailed_at(mut m, mut packet, std.sys.Clock.wall().ns, std.u64.MAX, std.u64.MAX)? else {
+        return []
+    }
+    events
+}
+
+/// Like `receive`, with an explicit wall clock and capacity caps (`max_events`, `max_bytes`).
+/// Returns `.None` without mutating session state if the decoded batch would exceed either cap.
+priv fn mtp_receive_detailed_at(
+    mut m: EncryptedMtp,
+    mut packet: [u8],
+    wall_ns: i64,
+    max_events: u64,
+    max_bytes: u64,
+) -> Option<(Vec<SessionEvent>, Vec<RawRpcError>)>
+    needs { LibCrypto } fails { CryptoError, SessionError, ServiceError, TlError } {
     let env = m.authenticate(mut packet)?
     let batch = Incoming {
-        state: m.state.clone(), events: [], salt: m.salt, offset: m.clock_offset_ns,
-        last_id: m.last_sent_id, wall: std.sys.Clock.wall().ns, budget: DEFAULT_MAX_PAYLOAD,
+        state: m.state.clone(), events: [], raw_errors: [], salt: m.salt, offset: m.clock_offset_ns,
+        last_id: m.last_sent_id, wall: wall_ns, budget: DEFAULT_MAX_PAYLOAD,
     }
     batch.state.remember(env.msg_id)?
     batch.dispatch(env.msg_id, env.seq_no, packet[env.body_start..env.body_end], false, .None, 0)?
@@ -752,12 +849,25 @@ pub fn EncryptedMtp.receive(mut m: EncryptedMtp, mut packet: [u8]) -> Vec<Sessio
     if sent < now - 300 || sent > now + 30 {
         fail .BadMessageId
     }
-    let Incoming { state, events, salt, offset, last_id, .. } = move batch
+    if batch.events.len() > max_events {
+        return .None
+    }
+    let total_bytes: u64 = 0
+    let ridx: u64 = 0
+    for ev in batch.events {
+        let (eb, next_ridx) = session_event_payload_bytes(ev, batch.raw_errors, ridx)
+        ridx = next_ridx
+        if eb > max_bytes - total_bytes {
+            return .None
+        }
+        total_bytes += eb
+    }
+    let Incoming { state, events, raw_errors, salt, offset, last_id, .. } = move batch
     m.state = move state
     m.salt = salt
     m.clock_offset_ns = offset
     m.last_sent_id = last_id
-    events
+    .Some((events, raw_errors))
 }
 
 /// Builds a valid server-side MTProto 2.0 encrypted packet (`x = 8`) using an `AuthKey`.
