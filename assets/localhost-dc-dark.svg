@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 144" width="660" height="144" fill="none" role="img" aria-label="Offline test topology: Blueblood client over real TCP sockets to three mock data centers (DC 1, DC 2, DC 4) on 127.0.0.1, showing copper login migration and cobalt file migration">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 144" width="660" height="144" fill="none" role="img" aria-label="Offline test topology: Blueblood client over real TCP sockets to three mock data centers (DC 1, DC 2, DC 4) on 127.0.0.1, showing crimson login migration and cobalt file migration">
   <defs>
-    <marker id="arr-copper-dark" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M0,1 L7,4 L0,7 Z" fill="#E2915A"/>
+    <marker id="arr-crimson-dark" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,1 L7,4 L0,7 Z" fill="#F0445E"/>
     </marker>
     <marker id="arr-cobalt-dark" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0,1 L7,4 L0,7 Z" fill="#6E8BFF"/>
@@ -20,8 +20,8 @@
   <text x="20" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8B949E">encrypted store</text>
 
   <!-- DC 1: bootstrap -->
-  <rect x="292" y="38" width="104" height="78" rx="6" fill="#161B22" stroke="#E2915A" stroke-width="1.25"/>
-  <text x="304" y="59" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#E2915A">DC 1</text>
+  <rect x="292" y="38" width="104" height="78" rx="6" fill="#161B22" stroke="#F0445E" stroke-width="1.25"/>
+  <text x="304" y="59" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#F0445E">DC 1</text>
   <text x="304" y="76" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5" fill="#E8EDF7">Bootstrap</text>
   <text x="304" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8B949E">2048-bit DH</text>
   <text x="304" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8B949E">PHONE_MIGRATE</text>
@@ -40,16 +40,16 @@
   <text x="548" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8B949E">auth transfer</text>
   <text x="548" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8B949E">file resume</text>
 
-  <!-- Client -> DC 1 (copper: login + key exchange) -->
-  <path d="M148,58 H288" stroke="#E2915A" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-copper-dark)"/>
-  <text x="158" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#E2915A">handshake + login</text>
+  <!-- Client -> DC 1 (crimson: login + key exchange) -->
+  <path d="M148,58 H288" stroke="#F0445E" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-crimson-dark)"/>
+  <text x="158" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#F0445E">handshake + login</text>
 
   <!-- Client -> DC 2 (cobalt: encrypted RPC + updates) -->
   <path d="M148,88 H254 V128 H466 V120" stroke="#6E8BFF" stroke-width="1.6" marker-end="url(#arr-cobalt-dark)"/>
   <text x="158" y="81" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#6E8BFF">encrypted RPC</text>
 
-  <!-- DC 1 -> DC 2 (copper migration hop) -->
-  <path d="M396,64 H410" stroke="#E2915A" stroke-width="1.6" marker-end="url(#arr-copper-dark)"/>
+  <!-- DC 1 -> DC 2 (crimson migration hop) -->
+  <path d="M396,64 H410" stroke="#F0445E" stroke-width="1.6" marker-end="url(#arr-crimson-dark)"/>
   <!-- DC 2 -> DC 4 (cobalt file migration hop) -->
   <path d="M518,64 H532" stroke="#6E8BFF" stroke-width="1.6" marker-end="url(#arr-cobalt-dark)"/>
 </svg>

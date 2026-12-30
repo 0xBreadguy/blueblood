@@ -6,7 +6,7 @@
 
 # blueblood
 
-![Language: Blood](https://img.shields.io/badge/language-Blood%200.0.28-B8622C?style=flat-square)
+![Language: Blood](https://img.shields.io/badge/language-Blood%200.0.28-DC1F3A?style=flat-square)
 ![Protocol: MTProto 2.0](https://img.shields.io/badge/protocol-MTProto%202.0-2446D8?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-3B4A6B?style=flat-square)
 ![Status: Experimental](https://img.shields.io/badge/status-experimental-2F8577?style=flat-square)
@@ -39,7 +39,7 @@ Testing a Telegram client usually means a phone number, a login code and a flood
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/localhost-dc-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/localhost-dc-light.svg" />
-  <img alt="Offline test topology: Blueblood client over real TCP sockets to three mock data centers (DC 1, DC 2, DC 4) on 127.0.0.1, showing copper login migration and cobalt file migration" src="assets/localhost-dc-light.svg" width="660" />
+  <img alt="Offline test topology: Blueblood client over real TCP sockets to three mock data centers (DC 1, DC 2, DC 4) on 127.0.0.1, showing crimson login migration and cobalt file migration" src="assets/localhost-dc-light.svg" width="660" />
 </picture>
 </p>
 

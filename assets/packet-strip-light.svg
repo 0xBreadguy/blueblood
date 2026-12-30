@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 54" width="660" height="54" fill="none" role="img" aria-label="MTProto 2.0 packet layout: 8-byte auth_key_id, 16-byte msg_key, AES-256-IGE encrypted payload">
-  <rect x="0" y="8" width="96" height="8" rx="1" fill="#B8622C"/>
+  <rect x="0" y="8" width="96" height="8" rx="1" fill="#DC1F3A"/>
   <rect x="100" y="8" width="164" height="8" rx="1" fill="#2446D8"/>
   <rect x="268" y="8" width="392" height="8" rx="1" fill="#C7D0E0"/>
   <g stroke="#FFFFFF" stroke-width="1.5" opacity="0.6">
@@ -8,7 +8,7 @@
     <line x1="562" y1="8" x2="562" y2="16"/>
   </g>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
-    <text x="0" y="33" fill="#B8622C" font-size="11.5" font-weight="600">auth_key_id</text>
+    <text x="0" y="33" fill="#DC1F3A" font-size="11.5" font-weight="600">auth_key_id</text>
     <text x="0" y="48" fill="#57606A" font-size="10.5">8 B</text>
     <text x="100" y="33" fill="#2446D8" font-size="11.5" font-weight="600">msg_key</text>
     <text x="100" y="48" fill="#57606A" font-size="10.5">16 B · SHA-256 KDF</text>
