@@ -1,0 +1,36 @@
+namespace blueblood
+
+/// All deadlines use the caller's monotonic clock. Attempt zero is the first retry.
+@derive(Copy, std.Eq, std.Show)
+pub struct RetryPolicy {
+    pub max_reconnect_attempts: u32 = 5
+    pub base_backoff_ns: u64 = 250_000_000
+    pub max_backoff_ns: u64 = 30_000_000_000
+    pub flood_sleep_threshold_s: u32 = 60
+    pub rpc_timeout_ns: u64 = 30_000_000_000
+    pub ping_interval_ns: u64 = 30_000_000_000
+    pub ping_disconnect_delay_s: i32 = 60
+    pub ack_flush_delay_ns: u64 = 1_000_000_000
+}
+
+pub fn RetryPolicy.retry_at_ns(p: RetryPolicy, now_ns: u64, attempt: u32) -> Option<u64> {
+    if attempt >= p.max_reconnect_attempts { return .None }
+    let delay = std.num.min(p.base_backoff_ns, p.max_backoff_ns)
+    for _ in 0..std.num.min(attempt, 64u32) {
+        delay = std.num.min(delay.saturating_add(delay), p.max_backoff_ns)
+    }
+    .Some(now_ns.saturating_add(delay))
+}
+
+pub fn RetryPolicy.flood_until_ns(p: RetryPolicy, now_ns: u64, error: RpcError) -> Option<u64> {
+    let wait = match error {
+        .FloodWait { seconds } => seconds
+        .FloodPremiumWait { seconds } | .SlowmodeWait { seconds } => {
+            if seconds < 0 { return .None }
+            seconds.to_u32()
+        }
+        _ => return .None
+    }
+    if wait > p.flood_sleep_threshold_s { return .None }
+    .Some(now_ns.saturating_add(wait.to_u64() * 1_000_000_000))
+}

@@ -1,0 +1,229 @@
+namespace blueblood
+
+// ============================================================================
+// Live smoke tests against Telegram's *test* data centers
+//
+// Nothing here runs by accident. Without BLUEBLOOD_LIVE=1 both commands refuse before they open a
+// socket, and the address, `test_mode` and the phone prefix are fixed so no real account is
+// reachable. Test DCs hold separate accounts from the ones people use.
+// ============================================================================
+
+priv const TEST_DC: i32 = 2
+priv const TEST_DC_IP: str = "149.154.167.40"
+/// Telegram reserves these numbers for tests. The next digit is the DC, repeated as the login code.
+priv const TEST_PHONE_PREFIX: str = "99966"
+priv const PROBE_NOTICE_WAIT_NS: u64 = 2_000_000_000
+priv const PROBE_PAGE: u64 = 20
+
+priv struct ProbeCredentials {
+    api_id: i32
+    api_hash: str
+}
+
+/// Reads the environment and nothing else. Returns the reason when a probe must not run.
+priv fn probe_gate() -> Result<ProbeCredentials, str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLUEBLOOD_LIVE") != .Some("1") {
+        return .Err("this connects to Telegram's test servers. Set BLUEBLOOD_LIVE=1 to allow it")
+    }
+    let .Some(id) = std.sys.Env.var("BLUEBLOOD_API_ID") else {
+        return .Err("set BLUEBLOOD_API_ID and BLUEBLOOD_API_HASH, from https://my.telegram.org")
+    }
+    let api_id = std.num.parse_u64(id) ?? 0
+    if api_id == 0 || api_id > 0x7fff_ffff { return .Err("BLUEBLOOD_API_ID is not a valid application ID") }
+    let hash = std.sys.Env.var("BLUEBLOOD_API_HASH") ?? ""
+    if hash.is_empty() { return .Err("set BLUEBLOOD_API_HASH, from https://my.telegram.org") }
+    .Ok(ProbeCredentials { api_id: api_id.to_i32(), api_hash: hash })
+}
+
+priv fn probe_config(creds: ProbeCredentials) -> ClientConfig {
+    ClientConfig {
+        api_id: creds.api_id, api_hash: creds.api_hash.clone(), system_version: "probe", app_version: "0.1.0",
+        transport: .Intermediate, obfuscated: true, test_mode: true,
+        dc_endpoints: [DcEndpoint { dc_id: TEST_DC, ip: TEST_DC_IP, port: 443, is_v6: false, media_only: false, tcpo_only: false }],
+    }
+}
+
+/// `blueblood probe-test-dc`: a key exchange, `initConnection` and two anonymous calls. Returns the
+/// exit status.
+priv fn run_probe_dc() -> u8
+    needs { std.sys.Env, std.sys.Stdio, LibCrypto, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let creds = match move probe_gate() {
+        .Ok(creds) => creds
+        .Err(why) => {
+            std.sys.Stdio.eprintln("blueblood probe-test-dc: $why")
+            return 2
+        }
+    }
+    let line = try with_client(probe_config(creds)) { c, _notices => try describe_dc(mut c) }
+    report("probe-test-dc", line)
+}
+
+priv fn describe_dc(mut c: Client) -> str fails { ClientError } {
+    let config = c.get_config()?
+    let nearest = c.get_nearest_dc()?
+    let dcs: Vec<i32> = []
+    for option in config.dc_options {
+        if !option.cdn && !dcs.contains(option.id) { dcs.push(option.id) }
+    }
+    "test DC ${c.known_home_dc()}: layer $TL_LAYER, ${dcs.len()} DCs, nearest DC ${nearest.nearest_dc}"
+}
+
+priv fn report(name: str, line: Result<Result<str, ClientError>, ClientError>) -> u8 needs { std.sys.Stdio } {
+    match line {
+        .Ok(.Ok(text)) => {
+            std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+            0
+        }
+        .Err(e) | .Ok(.Err(e)) => {
+            std.sys.Stdio.eprintln("blueblood $name: $e")
+            1
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// blueblood probe-test-account
+// ----------------------------------------------------------------------------
+
+priv enum ProbeLogin {
+    Phone { number: str, code: str, password: str },
+    Bot { token: str },
+}
+
+priv fn probe_login() -> Result<ProbeLogin, str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLUEBLOOD_TEST_BOT_TOKEN") is .Some(token) {
+        if token.is_empty() { return .Err("BLUEBLOOD_TEST_BOT_TOKEN must not be empty") }
+        return .Ok(.Bot { token: token })
+    }
+    let .Some(number) = std.sys.Env.var("BLUEBLOOD_TEST_PHONE") else {
+        return .Err("set BLUEBLOOD_TEST_PHONE to a ${TEST_PHONE_PREFIX}XYYYY test number, or BLUEBLOOD_TEST_BOT_TOKEN")
+    }
+    if number.len() != 10 || !number.starts_with(TEST_PHONE_PREFIX) || (std.num.parse_u64(number) ?? 0) == 0 {
+        return .Err("BLUEBLOOD_TEST_PHONE must be a ${TEST_PHONE_PREFIX}XYYYY test number, never a real one")
+    }
+    let dc = number[TEST_PHONE_PREFIX.len()..TEST_PHONE_PREFIX.len() + 1].clone()
+    if dc != "1" && dc != "2" && dc != "3" {
+        return .Err("BLUEBLOOD_TEST_PHONE test DC digit must be 1, 2 or 3")
+    }
+    .Ok(.Phone { number: number, code: "$dc$dc$dc$dc$dc", password: std.sys.Env.var("BLUEBLOOD_TEST_PASSWORD") ?? "" })
+}
+
+/// `blueblood probe-test-account`: every account feature once, on a test account. Returns the exit
+/// status.
+priv fn run_probe_account() -> u8
+    needs { std.sys.Env, std.sys.Stdio, LibCrypto, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let creds = match move probe_gate() {
+        .Ok(creds) => creds
+        .Err(why) => {
+            std.sys.Stdio.eprintln("blueblood probe-test-account: $why")
+            return 2
+        }
+    }
+    let login = match move probe_login() {
+        .Ok(login) => login
+        .Err(why) => {
+            std.sys.Stdio.eprintln("blueblood probe-test-account: $why")
+            return 2
+        }
+    }
+    let line = try with_client(probe_config(creds)) { c, notices => try exercise_account(mut c, notices, login) }
+    report("probe-test-account", line)
+}
+
+/// Signs in, uses each part of the client once and signs out. Only Saved Messages is written to,
+/// and the one message sent there is deleted again.
+priv fn exercise_account(mut c: Client, notices: std.sync.Receiver<UpdateNotice>, login: ProbeLogin) -> str
+    needs { LibCrypto, std.sys.Random, std.sys.Stdio } fails { ClientError } {
+    match login {
+        .Bot { token } => { let _ = c.bot_sign_in(token)? }
+        .Phone { number, code, password } => {
+            let sent = c.request_login_code(number)?
+            match c.sign_in(sent, code)? {
+                .Authorized { .. } => {}
+                .PasswordRequired => {
+                    if password.is_empty() { fail .PasswordRequired }
+                    let _ = c.check_password(std.bytes.of_str(password))?
+                }
+                .SignUpRequired { phone_code_hash } => fail .SignUpRequired { phone_code_hash: phone_code_hash }
+            }
+        }
+    }
+    let user = c.get_me()?
+    let me = c.signed_in_user()
+    if user is .UserData(d) && d.username is .Some(name) { let _ = c.resolve_username(name)? }
+    if login is .Bot { .. } {
+        c.log_out()?
+        // Bots have no dialogs, history or Saved Messages.
+        return "user $me: signed in and out as a bot"
+    }
+    let _ = c.init_updates()?
+    let saved = PeerKey { kind: .User, id: me }
+
+    let dialogs: u64 = 0
+    let pages = c.iter_dialogs(.Some(PROBE_PAGE))
+    while pages.next(mut c)?.is_some() { dialogs += 1 }
+
+    let .Some(id) = sent_message_id(c.send_message(saved, "blueblood probe")?) else {
+        c.log_out() catch { e => std.sys.Stdio.eprintln("blueblood probe cleanup log_out failed: $e") }
+        fail .InvalidState { detail: "messages.sendMessage did not name the new message" }
+    }
+    let outcome: Result<(u64, u64, u64), ClientError> = try {
+        let _ = c.edit_message(saved, id, "blueblood probe, edited")?
+        c.read_history(saved, id)?
+        let messages: u64 = 0
+        let file: Option<(blueblood.tl.InputFileLocation, i32)> = .None
+        let history = c.iter_messages(saved, .Some(PROBE_PAGE))
+        while history.next(mut c)? is .Some(m) {
+            messages += 1
+            if file.is_none() { file = document_of(m) }
+        }
+        let _ = c.upload_bytes("probe.txt", b"blueblood probe")?
+        let downloaded: u64 = 0
+        if file is .Some((location, dc)) { downloaded = c.download_location(location, .Some(dc), DOWNLOAD_BOUNDARY)?.len() }
+
+        let updates: u64 = 0
+        while notices.recv_timeout(PROBE_NOTICE_WAIT_NS) is .Ok(notice) {
+            updates += c.process_notice(notice)?.len()
+            c.ack_updates()
+        }
+        (messages, downloaded, updates)
+    }
+    match outcome {
+        .Ok((messages, downloaded, updates)) => {
+            let _ = c.delete_messages(saved, [id], true)?
+            c.log_out()?
+            "user $me: $dialogs dialogs, $messages messages, $downloaded bytes downloaded, $updates updates"
+        }
+        .Err(err) => {
+            let _ = c.delete_messages(saved, [id], true) catch { e => {
+                std.sys.Stdio.eprintln("blueblood probe cleanup delete_messages failed: $e")
+                0i32
+            } }
+            c.log_out() catch { e => std.sys.Stdio.eprintln("blueblood probe cleanup log_out failed: $e") }
+            fail err
+        }
+    }
+}
+
+/// The new message's ID. `messages.sendMessage` answers with either of these shapes.
+priv fn sent_message_id(updates: blueblood.tl.Updates) -> Option<i32> {
+    match updates {
+        .UpdateShortSentMessage(m) => return .Some(m.id)
+        .UpdatesData(d) => {
+            for u in d.updates { if u is .UpdateMessageID(m) { return .Some(m.id) } }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Where to download a message's attached document from, and its DC.
+priv fn document_of(message: blueblood.tl.Message) -> Option<(blueblood.tl.InputFileLocation, i32)> {
+    let .MessageData(m) = message else { return .None }
+    let .Some(media) = m.media else { return .None }
+    let .MessageMediaDocument(attached) = media.view() else { return .None }
+    let .Some(.DocumentData(d)) = attached.document else { return .None }
+    .Some((.InputDocumentFileLocation(blueblood.tl.InputDocumentFileLocation {
+        id: d.id, access_hash: d.access_hash, file_reference: d.file_reference.clone(), thumb_size: "",
+    }), d.dc_id))
+}

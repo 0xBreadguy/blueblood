@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 54" width="660" height="54" fill="none" role="img" aria-label="MTProto 2.0 packet layout: 8-byte auth_key_id, 16-byte msg_key, AES-256-IGE encrypted payload">
+  <rect x="0" y="8" width="96" height="8" rx="1" fill="#E2915A"/>
+  <rect x="100" y="8" width="164" height="8" rx="1" fill="#6E8BFF"/>
+  <rect x="268" y="8" width="392" height="8" rx="1" fill="#39445A"/>
+  <g stroke="#0D1117" stroke-width="1.5" opacity="0.6">
+    <line x1="366" y1="8" x2="366" y2="16"/>
+    <line x1="464" y1="8" x2="464" y2="16"/>
+    <line x1="562" y1="8" x2="562" y2="16"/>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <text x="0" y="33" fill="#E2915A" font-size="11.5" font-weight="600">auth_key_id</text>
+    <text x="0" y="48" fill="#8B949E" font-size="10.5">8 B</text>
+    <text x="100" y="33" fill="#6E8BFF" font-size="11.5" font-weight="600">msg_key</text>
+    <text x="100" y="48" fill="#8B949E" font-size="10.5">16 B · SHA-256 KDF</text>
+    <text x="268" y="33" fill="#E8EDF7" font-size="11.5" font-weight="600">AES-256-IGE payload</text>
+    <text x="268" y="48" fill="#8B949E" font-size="10.5">salt · session_id · msg_id · seq_no · TL body · 12–1024 B pad</text>
+  </g>
+</svg>

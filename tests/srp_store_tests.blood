@@ -1,0 +1,568 @@
+namespace blueblood
+
+// The exact values of `check_calculations_2` in grammers-crypto 0.12.0, two_factor_auth.rs.
+const SRP_SALT1: str = "5f483c38bd0986e7cdc95ae138ef4f49b951c1f81c713fecdef3af692cec4b4716ac9b770a195ebe"
+const SRP_SALT2: str = "b616fc6bbedf511119c5ed34629527f1"
+const SRP_B: str = "93f70ebd50f6426aca2568769599f91f24d01284cc51a449e62dcc1527dfe50126b2aa44238e4fb2331419ed4aebf1a0ae15e03abd18bfc52ca6baec564c13b5a1d2e357799897757bb736fdc2ceb1b56aacf19ab3548d6d922a522f0b51f40124c3bc9936aff3e1dcfbea39ac9ad2addc6af0ad30783278bbb84cab0ed8464b0ffeb2b0c93a39a5d97dba0105672ca5475373d8d23e54a6ac9bed9519e8bef4f00719f5ad56151be5537648df2f8e3e7265cb57fb94a054ce2a82b8cc664ad060e0d6c6df1879345440eb977fa0f2d36f31a253d8917732f133d40033a34b6152969b600d59cdabfea2ab2393ad659e56d66e13605b1f61e48e3cd65c0f58ac"
+const SRP_A_SECRET: str = "bf31574f34fce1e53891c59b7f62468a0ca682da8585df8de0a18873359755fbb1818878a9ee919bb1e94d20c5f0607e02a33176199bf3220256c9ea1a69f395a515d20539d88cda750a5252fb864f573f2b032f3b467d08b34fd9c89d1c5d06278e113e51d4e893c1c027455af4653f096607a4156d94fb8e1dc7cee5bfe32850982f941ae4414e83bf22df56270b43b7ccc44c26d40886464da8e344a8540795b8f69b8f508552a723cd6931e1d69204e8e9dc056f0a2a10a0d7951e355f3edef5a5e18a9091295a51eb9db10b8b0d30489c8d29bc0cd86e97781f5e30c5b6bfe7caf4aae81b282e653ac48aa1a8fde789722bc04f4320cd9f86849fe05ca4"
+const SRP_A: str = "0fa12bc655b1187a28296a69ae565d682782e0ceb05a089c0c41c1dce983dc7f4a53434ea78e065d9e1cb60e427b4468a4780609feba2f55654ee2efe0aeb72edafde2652e26ed5b4d4baad9d2a381806af63416bf6263df45a43d85be5401bc223ebfac09421caddd7e260bd6b86542133c048d6cd54b38d8e2ccdf6b550e875b1353a4acfe3292ffb56a0f58b2a39027c9bfdd91fd4c531d23c77d6e8f7d583eaeea316dedded69935296ce7ea34e9be6ef2fbd829eac4c9bd646dc1563e47f77b91431ca002cf79fc149d968272835c15ca1c6b2c5e03712a2e1b5d52f5e4faa1c16cb177fafd96a6aa5b4b3f4c649915644b63855cfb38561ff17fedfb8a"
+const SRP_M1: str = "4d7af412c5a2e7b15467376bd118b853604e687b31f51c4980c4d7c1876613e3"
+// Derived with Python's hashlib and pow() from the api/srp text, by a script that also reproduces
+// the vector above: B = 5 (one byte, so B - k*v wraps), an empty salt1 and g = 4.
+const SRP_WRAP_A: str = "6e07397ba3ea8fddd3b2341a3adb2e8967beda451050692acbe9e8023105aebf2cde2e0bab0028e19811c6678aed3694cf3879e6a26ddd8df925af714984b05ff22f329ba15f15da0c4598ed1bb74800b6292ce74ff6e45fb4427fa04e4ddd244871fc00ac2d8cc337256df7f3bbcd77092eefe3b9f31576df18c63f1c6cefd790de4301438a605d258486c29a2290e81357cb1e5ca85af592e7ea12c1e3f84a1003bbbed0e7ef1118c00b3536c7599e0729ebcb4ddd705686f2143689f0c4609a4d8f7232e3906f8b56d458a8eaac7234f0f884feddda225e026952596bcb82799315d9a5cbd8308f1182584ac789a9bfef102a67696670ec08fa1846118067"
+const SRP_WRAP_M1: str = "c2c0d53e9c75dcb16f7af157dfed3bec895c6c3cd2a529d77b4dcddce307bc39"
+/// Same script, the recorded challenge and a = 2^2048 - 1, so a + u*x exceeds p.
+const SRP_LARGE_A: str = "2a1e067731394cbf35176cefbc9f9b631ee5cb66f3bca2b1c85c4bf23b9a7000a97eae2b0d6a0462039cf48e0e22b88fee0443abe66da6d6c1fa61cd9fa8d921725525c1f7385be1cd34c00100af45b289d75eb54ab1241ee7936bda8eed6544b5979a60906df642867b16dd36dcbcb163e1bacdc39277ef72078e99b0e5ddf67d2ced61f13e87f6bc63334a0b631998bcd8c1a026d4a756b97e1642eb800ea22a9a113b11488ffc6b985f4b23ed65c44f6d163d37dc45f714f25932acb63a1490f4e7bf2748d7dc22cef3c2266cda6272a335a8b2f44fa9e50fa150638a3db4e70a0a2e5364ce2f3cc4fe7ca513a4a3fd4cd923df51f114db12393064af64ca"
+const SRP_LARGE_M1: str = "7681d7c9dbbf36ba9ae83a0df6b62485b237c71464e2b2d286def3f2b5d097cb"
+
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(n - 1, 7) }
+}
+
+priv fn srp_password() -> Vec<u8> { std.bytes.of_str("234567") }
+
+/// The recorded challenge with one part replaced.
+priv fn srp_try(srp_b: [u8], g: i32, p: [u8]) -> Result<SrpProof, SrpError> needs { LibCrypto } {
+    provide { AuthScriptedRandom(auth_test_hex(SRP_A_SECRET)) } {
+        try compute_srp(srp_password(), 9, srp_b, auth_test_hex(SRP_SALT1), auth_test_hex(SRP_SALT2), g, p)
+    }
+}
+
+test "SRP reproduces the grammers vector byte for byte" {
+    provide { LibCrypto } {
+        let proof = match srp_try(auth_test_hex(SRP_B), 3, auth_test_hex(TEST_DH_PRIME)) {
+            .Ok(x) => x.clone()
+            .Err(e) => fail e
+        }
+        assert proof.srp_id == 9
+        assert std.enc.hex_str(proof.a) == SRP_A
+        assert std.enc.hex_str(proof.m1) == SRP_M1
+    }
+}
+
+test "SRP wraps t, pads a short B and takes an empty salt" {
+    provide { LibCrypto, AuthScriptedRandom(auth_test_hex(SRP_A_SECRET)) } {
+        let b: [u8; 1] = [5]
+        let none: [u8; 0] = []
+        let proof = compute_srp(std.bytes.of_str("pässwörd 🔐"), -1, b, none, auth_test_hex(SRP_SALT2), 4, auth_test_hex(TEST_DH_PRIME))?
+        assert std.enc.hex_str(proof.a) == SRP_WRAP_A
+        assert std.enc.hex_str(proof.m1) == SRP_WRAP_M1
+    }
+}
+
+test "SRP never reduces the exponent a + u*x mod p" {
+    provide { LibCrypto, AuthScriptedRandom(Vec.filled<u8>(256, 0xff)) } {
+        let proof = compute_srp(srp_password(), 9, auth_test_hex(SRP_B), auth_test_hex(SRP_SALT1), auth_test_hex(SRP_SALT2), 3, auth_test_hex(TEST_DH_PRIME))?
+        assert std.enc.hex_str(proof.a) == SRP_LARGE_A
+        assert std.enc.hex_str(proof.m1) == SRP_LARGE_M1
+    }
+}
+
+test "SRP with a wrong password keeps A and changes M1" {
+    provide { LibCrypto, AuthScriptedRandom(auth_test_hex(SRP_A_SECRET)) } {
+        let proof = compute_srp(b"234568", 9, auth_test_hex(SRP_B), auth_test_hex(SRP_SALT1), auth_test_hex(SRP_SALT2), 3, auth_test_hex(TEST_DH_PRIME))?
+        assert std.enc.hex_str(proof.a) == SRP_A
+        assert std.enc.hex_str(proof.m1) != SRP_M1
+    }
+}
+
+test "SRP refuses unsafe groups and any B outside 0 < B < p" {
+    provide { LibCrypto } {
+        let p = auth_test_hex(TEST_DH_PRIME)
+        let b = auth_test_hex(SRP_B)
+        let unsafe: Result<SrpProof, SrpError> = .Err(.Dh { error: .UnsafePrime })
+        assert srp_try(b, 3, auth_test_hex(TEST_COMPOSITE)) == unsafe
+        assert srp_try(b, 3, auth_test_hex(TEST_UNSAFE_PRIME)) == unsafe
+        assert srp_try(b, 3, p.view_of()[1..]) == unsafe
+        assert srp_try(b, 3, []) == unsafe
+        // grammers' other vector uses p = 47, which no client may accept.
+        let tiny = Vec.filled<u8>(256, 0)
+        tiny[255] = 47
+        assert srp_try(b, 3, tiny) == unsafe
+
+        let generators: Vec<i32> = [0, 1, 2, 8, -3, std.i32.MIN]
+        for g in generators { assert srp_try(b, g, p) == .Err(.Dh { error: .BadGenerator }) }
+
+        let range: Result<SrpProof, SrpError> = .Err(.Dh { error: .PublicValueOutOfRange })
+        assert srp_try([], 3, p) == range
+        assert srp_try(Vec.filled<u8>(256, 0), 3, p) == range
+        assert srp_try(p, 3, p) == range
+        assert srp_try(Vec.filled<u8>(256, 0xff), 3, p) == range
+        assert srp_try(Vec.filled<u8>(257, 1), 3, p) == range
+        // Both ends of the SRP range lie outside the DH margin, and are still accepted.
+        let top = p.clone()
+        top[255] = top[255] - 1
+        assert (try validate_dh(p, 3, top)) == .Err(.PublicValueOutOfRange)
+        assert srp_try(top, 3, p).is_ok()
+        let one: [u8; 1] = [1]
+        assert srp_try(one, 3, p).is_ok()
+    }
+}
+
+test "SRP redraws a fresh secret when A or u is zero, and gives up after 16" {
+    let script = std.rand.stream_bytes(5, 256 * 16)
+    let seen = std.bytes.Bytes.new()
+    provide { AuthScriptedRandom(script.clone()) } {
+        assert srp_draw({ a =>
+            seen.push_bytes(a)
+            if seen.len() < 768 { SRP_RETRY } else { 1 }
+        })? == 1
+    }
+    assert seen.view_of() == script.view_of()[..768]
+    seen.clear()
+    provide { AuthScriptedRandom(script.clone()) } {
+        assert (try srp_draw({ a =>
+            seen.push_bytes(a)
+            SRP_RETRY
+        })) == .Err(.Entropy)
+    }
+    assert seen.view_of() == script.view_of()
+}
+
+test "SRP fails on missing or short entropy" {
+    provide { LibCrypto } {
+        let p = auth_test_hex(TEST_DH_PRIME)
+        let b = auth_test_hex(SRP_B)
+        provide { NoRandom } { assert (try compute_srp(b"x", 1, b, b"1", b"2", 3, p)) == .Err(.Entropy) }
+        provide { ShortRandom } { assert (try compute_srp(b"x", 1, b, b"1", b"2", 3, p)) == .Err(.Entropy) }
+    }
+}
+
+test "account.password becomes an SRP proof or a typed refusal" {
+    provide { LibCrypto, AuthScriptedRandom(auth_test_hex(SRP_A_SECRET)) } {
+        let pw = blueblood.tl.AccountPassword {
+            has_recovery: false, has_secure_values: false, has_password: true,
+            current_algo: .Some(.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(
+                blueblood.tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+                    salt1: auth_test_hex(SRP_SALT1), salt2: auth_test_hex(SRP_SALT2), g: 3, p: auth_test_hex(TEST_DH_PRIME),
+                })),
+            srp_B: .Some(auth_test_hex(SRP_B)), srp_id: .Some(-77), hint: .None, email_unconfirmed_pattern: .None,
+            new_algo: .PasswordKdfAlgoUnknown(blueblood.tl.PasswordKdfAlgoUnknown {}),
+            new_secure_algo: .SecurePasswordKdfAlgoUnknown(blueblood.tl.SecurePasswordKdfAlgoUnknown {}),
+            secure_random: [], pending_reset_date: .None, login_email_pattern: .None,
+        }
+        // Refusals come first: none of them may spend the scripted secret.
+        let bad = pw.clone()
+        bad.srp_id = .None
+        assert (try srp_proof_for_account(bad, srp_password())) is .Err(.InvalidPasswordState)
+        bad = pw.clone()
+        bad.srp_B = .None
+        assert (try srp_proof_for_account(bad, srp_password())) is .Err(.InvalidPasswordState)
+        bad = pw.clone()
+        bad.current_algo = .None
+        assert (try srp_proof_for_account(bad, srp_password())) is .Err(.InvalidPasswordState)
+        bad.current_algo = .Some(.PasswordKdfAlgoUnknown(blueblood.tl.PasswordKdfAlgoUnknown {}))
+        assert (try srp_proof_for_account(bad, srp_password())) is .Err(.UnsupportedAlgo)
+
+        let answer = srp_proof_for_account(pw, srp_password())?
+        assert answer.srp_id == -77
+        assert std.enc.hex_str(answer.a) == SRP_A
+        assert std.enc.hex_str(answer.m1) == SRP_M1
+    }
+}
+
+test "md5_hex matches RFC 1321" {
+    provide { LibCrypto } {
+        assert md5_hex(std.bytes.of_str(""))? == "d41d8cd98f00b204e9800998ecf8427e"
+        assert md5_hex(std.bytes.of_str("abc"))? == "900150983cd24fb0d6963f7d28e17f72"
+        assert md5_hex(std.bytes.of_str("message digest"))? == "f96b697d7cb7938d525a2f31aaf161d0"
+    }
+}
+
+test "the known-prime fast path skips only the primality proof" {
+    provide { LibCrypto, std.sys.Clock.Live } {
+        let p = auth_test_hex(TEST_DH_PRIME)
+        let g_a = Vec.filled<u8>(256, 0x55)
+        let started = std.sys.Clock.now()
+        // Without the fast path this takes over ten seconds.
+        for _ in 0..100 { validate_dh(p, 3, g_a)? }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+        validate_dh(p, 4, g_a)?
+        assert (try validate_dh(p, 2, g_a)) == .Err(.BadGenerator)
+
+        let one: [u8; 1] = [1]
+        assert (try validate_dh(p, 3, one)) == .Err(.PublicValueOutOfRange)
+        assert (try validate_dh(p, 3, p)) == .Err(.PublicValueOutOfRange)
+        assert (try validate_dh(p, 3, Vec.filled<u8>(256, 0xff))) == .Err(.PublicValueOutOfRange)
+        assert (try validate_dh(auth_test_hex(TEST_COMPOSITE), 3, g_a)) == .Err(.UnsafePrime)
+        assert (try validate_dh(auth_test_hex(TEST_UNSAFE_PRIME), 3, g_a)) == .Err(.UnsafePrime)
+        // One flipped bit anywhere falls back to the full proof.
+        p[128] ^= 1u8
+        assert (try validate_dh(p, 3, g_a)) == .Err(.UnsafePrime)
+    }
+}
+
+test "AES-256-GCM matches the NIST vector and the std implementation, and wipes refused output" {
+    provide { LibCrypto } {
+        // Test case 16 of the GCM specification submitted to NIST.
+        let key = auth_test_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+        let nonce = auth_test_hex("cafebabefacedbaddecaf888")
+        let aad = auth_test_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let data = auth_test_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        let sealed = Vec.filled<u8>(76, 0)
+        gcm_seal(key, nonce, aad, data, mut sealed)?
+        assert std.enc.hex_str(sealed) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+        let other = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_seal(key, nonce, aad, data, mut other)?
+        assert other.view_of() == sealed.view_of()
+
+        let out = Vec.filled<u8>(60, 0xaa)
+        gcm_open(key, nonce, aad, sealed, mut out)?
+        assert out == data
+        let zeros = Vec.filled<u8>(60, 0)
+        let at: Vec<u64> = [0, 59, 60, 75]
+        for i in at {
+            sealed[i] ^= 1u8
+            out = Vec.filled<u8>(60, 0xaa)
+            assert (try gcm_open(key, nonce, aad, sealed, mut out)) == .Err(.MessageKeyMismatch)
+            assert out == zeros
+            sealed[i] ^= 1u8
+        }
+        assert (try gcm_open(key, nonce, aad.view_of()[1..], sealed, mut out)) == .Err(.MessageKeyMismatch)
+        assert (try gcm_open(key, nonce.view_of()[1..], aad, sealed, mut out)) == .Err(.InvalidLength)
+        assert (try gcm_open(key.view_of()[1..], nonce, aad, sealed, mut out)) == .Err(.InvalidLength)
+        assert (try gcm_seal(key, nonce, aad, data, mut out)) == .Err(.InvalidLength)
+    }
+}
+
+const STORE_TEST_KEY: [u8; 32] = [23; 32]
+
+priv fn store_test_dc(id: i32, fill: u8) -> StoredDc {
+    StoredDc {
+        dc_id: id,
+        endpoints: [
+            DcEndpoint { dc_id: id, ip: "149.154.167.50", port: 443, is_v6: false, media_only: false, tcpo_only: true },
+            DcEndpoint { dc_id: -id, ip: "2001:67c:4e8:f002::a", port: 65535, is_v6: true, media_only: true, tcpo_only: false },
+        ],
+        auth_key: std.crypto.Secret.new(Vec.filled<u8>(256, fill)),
+        salt: std.i64.MIN + id.to_i64(),
+        clock_offset_ns: -123456789,
+    }
+}
+
+priv fn store_test_snapshot() -> SessionSnapshot {
+    let dcs = Vec.new_linear<StoredDc>()
+    dcs.push_linear(store_test_dc(2, 71))
+    dcs.push_linear(store_test_dc(4, 72))
+    dcs.push_linear(StoredDc { dc_id: 10001, endpoints: [], auth_key: std.crypto.Secret.new(Vec.filled<u8>(256, 0)), salt: 0, clock_offset_ns: std.i64.MAX })
+    SessionSnapshot {
+        home_dc: 4, user_id: 7_000_000_000, dcs: move dcs,
+        peers: [
+            PeerHash { key: PeerKey { kind: .User, id: 1 }, access_hash: std.i64.MIN, min: false },
+            PeerHash { key: PeerKey { kind: .Chat, id: -5 }, access_hash: 0, min: false },
+            PeerHash { key: PeerKey { kind: .Channel, id: std.i64.MAX }, access_hash: 0x0123_4567_89ab_cdef, min: true },
+        ],
+        updates: .Some(UpdateState { pts: 9, qts: -1, date: std.i32.MAX, seq: 3, channels: [ChannelPts { channel_id: 1 << 40, pts: 12 }] }),
+    }
+}
+
+priv fn assert_same_snapshot(a: SessionSnapshot, b: SessionSnapshot) {
+    assert a.home_dc == b.home_dc && a.user_id == b.user_id
+    assert a.peers == b.peers
+    assert a.updates == b.updates
+    assert a.dcs.len() == b.dcs.len()
+    for i in 0..a.dcs.len() {
+        assert a.dcs[i].dc_id == b.dcs[i].dc_id && a.dcs[i].endpoints == b.dcs[i].endpoints
+        assert a.dcs[i].salt == b.dcs[i].salt && a.dcs[i].clock_offset_ns == b.dcs[i].clock_offset_ns
+        assert a.dcs[i].auth_key.expose_bytes() == b.dcs[i].auth_key.expose_bytes()
+    }
+}
+
+/// What opening `path` is refused with, if it is.
+priv fn store_test_refusal(path: str, key: [u8; 32]) -> Option<StoreError>
+    needs { std.sys.Fs, LibCrypto } fails { std.sys.IoError, CryptoError } {
+    try {
+        let (s, snap) = OpenStore.open(path, key, trust_tag(false, [])?)?
+        OpenStore.close(move s)
+        SessionSnapshot.close(move snap)
+        .None
+    } catch {
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind: kind, path: at.clone() }
+        CryptoError.InvalidLength | CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch | CryptoError.Backend => fail .Backend
+        e => .Some(e)
+    }
+}
+
+/// What saving is refused with, if it is.
+priv fn store_test_save_refusal(mut s: OpenStore, snap: SessionSnapshot) -> Option<StoreError>
+    needs { std.sys.Fs, std.sys.Random, LibCrypto } fails { std.sys.IoError, std.os.Errno, CryptoError } {
+    try {
+        s.save_snapshot(snap)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path.clone() }
+        CryptoError.InvalidLength | CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch | CryptoError.Backend => fail .Backend
+        std.os.Errno { code } => fail std.os.Errno { code }
+        e => .Some(e)
+    }
+}
+
+/// Opens `path`, saves `snap` and closes again.
+priv fn store_test_put(path: str, snap: SessionSnapshot)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto } fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError } {
+    let (s, old) = OpenStore.open(path, STORE_TEST_KEY, trust_tag(false, [])?)?
+    SessionSnapshot.close(move old)
+    defer OpenStore.close(move s)
+    s.save_snapshot(snap)?
+}
+
+/// Checks that opening `path` yields exactly `want`.
+priv fn assert_reloads(path: str, want: SessionSnapshot)
+    needs { std.sys.Fs, LibCrypto } fails { std.sys.IoError, StoreError, CryptoError } {
+    let (s, got) = OpenStore.open(path, STORE_TEST_KEY, trust_tag(false, [])?)?
+    OpenStore.close(move s)
+    assert_same_snapshot(got, want)
+    SessionSnapshot.close(move got)
+}
+
+test "a fresh store saves every DC, peer and update state and reloads them exactly" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        let snap = store_test_snapshot()
+        defer SessionSnapshot.close(move snap)
+        let first: Vec<u8> = []
+        {
+            let (s, empty) = OpenStore.open("tg.session", STORE_TEST_KEY, trust_tag(false, [])?)?
+            defer OpenStore.close(move s)
+            defer SessionSnapshot.close(move empty)
+            assert empty.home_dc == 0 && empty.user_id == 0 && empty.dcs.is_empty()
+            assert empty.peers.is_empty() && empty.updates.is_none()
+            assert !std.sys.Fs.exists("tg.session")?
+            // The empty session round-trips too.
+            s.save_snapshot(empty)?
+            s.save_snapshot(snap)?
+            first = std.sys.Fs.read("tg.session")?
+            s.save_snapshot(snap)?
+            assert std.sys.Fs.read("tg.session")? != first
+        }
+
+        assert first.view_of()[0..8] == b"BBSS\x01\x00\x00\x00"
+        assert read_u32_le(first, 8).to_u64() == first.len() - 40
+        assert_reloads("tg.session", snap)?
+    }
+}
+
+test "store trust depends on environment and key set, independent of order and repetition" {
+    provide { LibCrypto } {
+        let prod = RsaPublicKey.telegram_production()?
+        let other = RsaPublicKey.telegram_test()?
+        assert trust_tag(false, [])? == trust_tag(false, [prod.clone()])?
+        assert trust_tag(true, [])? == trust_tag(true, [other.clone()])?
+        assert trust_tag(false, [prod.clone()])? != trust_tag(true, [prod.clone()])?
+        assert trust_tag(false, [prod.clone(), other.clone()])? == trust_tag(false, [other, prod.clone(), prod])?
+    }
+}
+
+test "tampering, truncation and a wrong key are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        let snap = store_test_snapshot()
+        defer SessionSnapshot.close(move snap)
+        store_test_put("a", snap)?
+        let good = std.sys.Fs.read("a")?
+
+        let wrong = STORE_TEST_KEY
+        wrong[31] ^= 1u8
+        assert store_test_refusal("a", wrong)? == .Some(.AuthenticationFailed)
+        // Magic, epoch (0 is invalid), length, nonce, ciphertext, tag.
+        let spots: Vec<(u64, StoreError)> = [
+            (0, .InvalidRecord), (4, .InvalidRecord), (8, .InvalidRecord), (12, .AuthenticationFailed),
+            (24, .AuthenticationFailed), (good.len() - 1, .AuthenticationFailed),
+        ]
+        for (at, want) in spots {
+            let bad = good.clone()
+            bad[at] ^= 1u8
+            std.sys.Fs.write("a", bad)?
+            assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(want)
+        }
+        let cuts: Vec<u64> = [0, 7, 8, 11, 12, 39, 40, good.len() - 1]
+        for n in cuts {
+            std.sys.Fs.write("a", good.view_of()[..n].to_vec())?
+            assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(.InvalidRecord)
+        }
+        // A future epoch fails with NewerSchema even if truncated after the 8-byte prefix.
+        let future = good.clone()
+        future[4] = 2
+        std.sys.Fs.write("a", future)?
+        assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(.NewerSchema { found: 2, supported: 1 })
+        std.sys.Fs.write("a", good)?
+        assert store_test_refusal("a", STORE_TEST_KEY)?.is_none()
+    }
+}
+
+test "a newer epoch is refused on open and on save, and left untouched" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        let newer: Vec<u8> = b"BBSS\x02\x00\x00\x00 a layout this version has never seen"
+        let want: StoreError = .NewerSchema { found: 2, supported: 1 }
+        let snap = store_test_snapshot()
+        defer SessionSnapshot.close(move snap)
+        {
+            let (s, none) = OpenStore.open("a", STORE_TEST_KEY, trust_tag(false, [])?)?
+            SessionSnapshot.close(move none)
+            defer OpenStore.close(move s)
+            s.save_snapshot(snap)?
+            // Another program replaces the record while this store is open.
+            std.sys.Fs.write("a", newer)?
+            assert store_test_save_refusal(mut s, snap)? == .Some(want)
+        }
+        assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(want)
+
+        let one = SessionStore { path: "a" }
+        let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 71))?, -9)?
+        defer EncryptedMtp.close(move m)
+        assert try { one.save(STORE_TEST_KEY, 2, 7, m)?; false } catch { StoreError.NewerSchema { found: 2, supported: 1 } => true, _ => ? }
+        assert try {
+            let (_, _, unexpected) = one.load(STORE_TEST_KEY)?
+            EncryptedMtp.close(move unexpected)
+            false
+        } catch { StoreError.NewerSchema { found: 2, supported: 1 } => true, _ => ? }
+        assert std.sys.Fs.read("a")? == newer
+
+        // Saving over a file that isn't a session, or another key's record, is refused as well.
+        std.sys.Fs.write("b", b"notes, not a session")?
+        assert try { SessionStore { path: "b" }.save(STORE_TEST_KEY, 2, 7, m)?; false } catch { StoreError.InvalidRecord => true, _ => ? }
+        let other: [u8; 32] = [9; 32]
+        SessionStore { path: "d" }.save(other, 2, 7, m)?
+        let foreign = std.sys.Fs.read("d")?
+        let (c, none) = OpenStore.open("c", STORE_TEST_KEY, trust_tag(false, [])?)?
+        SessionSnapshot.close(move none)
+        defer OpenStore.close(move c)
+        std.sys.Fs.write("c", foreign)?
+        assert store_test_save_refusal(mut c, snap)? == .Some(.AuthenticationFailed)
+        assert std.sys.Fs.read("c")? == foreign
+    }
+}
+
+test "one path has one owner until close" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        {
+            let (s, snap) = OpenStore.open("a", STORE_TEST_KEY, trust_tag(false, [])?)?
+            SessionSnapshot.close(move snap)
+            defer OpenStore.close(move s)
+            assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(.Locked)
+            let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 71))?, -9)?
+            defer EncryptedMtp.close(move m)
+            assert try {
+                let (_, _, loaded) = SessionStore { path: "a" }.load(STORE_TEST_KEY)?
+                EncryptedMtp.close(move loaded)
+                false
+            } catch { StoreError.Locked => true, _ => ? }
+            assert try { SessionStore { path: "a" }.save(STORE_TEST_KEY, 2, 7, m)?; false } catch { StoreError.Locked => true, _ => ? }
+            assert store_test_refusal("b", STORE_TEST_KEY)?.is_none()
+        }
+        // A refused open gives the lock back too.
+        std.sys.Fs.write("a", b"junkjunk")?
+        assert store_test_refusal("a", STORE_TEST_KEY)? == .Some(.InvalidRecord)
+        std.sys.Fs.remove("a")?
+        assert store_test_refusal("a", STORE_TEST_KEY)?.is_none()
+    }
+}
+
+test "a snapshot past a limit is refused before anything is written" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        let (s, snap) = OpenStore.open("a", STORE_TEST_KEY, trust_tag(false, [])?)?
+        defer OpenStore.close(move s)
+        defer SessionSnapshot.close(move snap)
+        s.save_snapshot(snap)?
+        let before = std.sys.Fs.read("a")?
+        let fits = PeerHash { key: PeerKey { kind: .User, id: 1 }, access_hash: 2, min: false }
+        snap.peers = Vec.filled<PeerHash>(STORE_MAX_PEERS + 1, fits)
+        assert store_test_save_refusal(mut s, snap)? == .Some(.InvalidSnapshot)
+        snap.peers = []
+        snap.dcs.push_linear(StoredDc { dc_id: 1, endpoints: [], auth_key: std.crypto.Secret.new(Vec.filled<u8>(255, 1)), salt: 0, clock_offset_ns: 0 })
+        assert store_test_save_refusal(mut s, snap)? == .Some(.InvalidSnapshot)
+        std.crypto.Secret.wipe(std.mem.replace(mut snap.dcs[0].auth_key, std.crypto.Secret.new(Vec.filled<u8>(256, 1))))
+        let ip = Vec.filled<u8>(256, 'x').to_str()?
+        snap.dcs[0].endpoints = [DcEndpoint { dc_id: 1, ip: ip, port: 1, is_v6: false, media_only: false, tcpo_only: false }]
+        assert store_test_save_refusal(mut s, snap)? == .Some(.InvalidSnapshot)
+        assert std.sys.Fs.read("a")? == before
+    }
+}
+
+/// Whether an authenticated payload decodes. It must never trap.
+priv fn store_test_decodes(b: [u8]) -> bool {
+    match move (try decode_snapshot(b)) {
+        .Ok(s) => {
+            SessionSnapshot.close(move s)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "the payload decoder refuses every truncation and survives mutation" (seed: u64) {
+    let snap = store_test_snapshot()
+    defer SessionSnapshot.close(move snap)
+    let out = std.bytes.Bytes.new()
+    encode_snapshot(snap, mut out)
+    assert out.len() == snapshot_size(snap)?
+    let good = std.bytes.Bytes.into_vec(move out)
+    assert store_test_decodes(good)
+    for n in 0..good.len() { assert !store_test_decodes(good.view_of()[..n]) }
+    let long = good.clone()
+    long.push(0)
+    assert !store_test_decodes(long)
+    let noise = std.rand.stream_bytes(seed, 6000)
+    let refused: u64 = 0
+    for i in 0..2000 {
+        let bad = good.clone()
+        bad[(noise[3 * i].to_u64() | (noise[3 * i + 1].to_u64() << 8)) % bad.len()] = noise[3 * i + 2]
+        if !store_test_decodes(bad) { refused += 1 }
+    }
+    assert refused > 0
+}
+
+test "SessionStore keeps other DCs for the same user and drops them for another" {
+    provide { std.sys.MemFs, std.sys.Random.Live, LibCrypto } {
+        let snap = store_test_snapshot()
+        defer SessionSnapshot.close(move snap)
+        store_test_put("a", snap)?
+
+        let one = SessionStore { path: "a" }
+        let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 99))?, -9)?
+        defer EncryptedMtp.close(move m)
+        m.clock_offset_ns = -5
+        one.save(STORE_TEST_KEY, 2, snap.user_id, m)?
+        let (dc, user, restored) = one.load(STORE_TEST_KEY)?
+        defer EncryptedMtp.close(move restored)
+        assert dc == 2 && user == snap.user_id && restored.salt == -9 && restored.clock_offset_ns == -5
+        assert restored.session_id != m.session_id
+        assert restored.auth_key.key_id == m.auth_key.key_id
+        let (t, merged) = OpenStore.open("a", STORE_TEST_KEY, trust_tag(false, [])?)?
+        OpenStore.close(move t)
+        defer SessionSnapshot.close(move merged)
+        assert merged.dcs.len() == 3 && merged.peers == snap.peers && merged.updates == snap.updates
+        assert merged.dcs[0].endpoints == snap.dcs[0].endpoints
+        assert merged.dcs[1].auth_key.expose_bytes() == snap.dcs[1].auth_key.expose_bytes()
+
+        one.save(STORE_TEST_KEY, 5, 1, m)?
+        let (u, fresh) = OpenStore.open("a", STORE_TEST_KEY, trust_tag(false, [])?)?
+        OpenStore.close(move u)
+        defer SessionSnapshot.close(move fresh)
+        assert fresh.home_dc == 5 && fresh.user_id == 1 && fresh.dcs.len() == 1
+        assert fresh.peers.is_empty() && fresh.updates.is_none()
+    }
+}
+
+test "on a real disk the store commits durably, privately and under one lock" {
+    provide { std.sys.Host, LibCrypto } {
+        let dir = std.r#test.TempDir.with_prefix("blueblood-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tg.session")?
+        let snap = store_test_snapshot()
+        defer SessionSnapshot.close(move snap)
+        {
+            let (s, old) = OpenStore.open(path, STORE_TEST_KEY, trust_tag(false, [])?)?
+            SessionSnapshot.close(move old)
+            defer OpenStore.close(move s)
+            assert store_test_refusal(path, STORE_TEST_KEY)? == .Some(.Locked)
+            s.save_snapshot(snap)?
+        }
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // The record and the lock file: no staging file is left behind.
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        assert_reloads(path, snap)?
+    }
+}

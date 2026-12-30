@@ -1,0 +1,1051 @@
+namespace blueblood
+
+// ============================================================================
+// MTProto 2.0 Encrypted Session State Machine (Sans-I/O) + Loopback Harness
+// ============================================================================
+
+/// Telegram's limit for one `msg_container`.
+priv const MAX_CONTAINER_ENTRIES: u32 = 1024
+/// Holds a full container and its envelope without evicting any of its own IDs.
+pub const MAX_REPLAY_WINDOW: u64 = 2048
+/// Recent packets without a pending RPC that the server may still reject.
+priv const MAX_STANDALONE: u64 = 32
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Envelope {
+    pub msg_id: u64
+    pub seq_no: i32
+    pub body_start: u64
+    pub body_end: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionError {
+    InvalidBodyLength,
+    InvalidPadding,
+    WrongSession,
+    BadMessageId,
+    Replay,
+    SequenceExhausted,
+    InvalidEntropy,
+}
+
+/// Linear MTProto 2.0 session: exclusively owns its `AuthKey`, counters, and replay set.
+/// Linearity prevents accidentally cloning sequence numbers, replay windows, or key handles.
+pub linear struct EncryptedMtp {
+    priv auth_key: AuthKey
+    pub salt: i64
+    pub session_id: i64
+    pub clock_offset_ns: i64 = 0
+    priv last_sent_id: u64
+    priv sent_content: u32
+    priv state: SessionState
+}
+
+priv fn random_session_id() -> i64 needs { std.sys.Random } fails { std.os.Errno, SessionError } {
+    let bytes = std.sys.Random.bytes(8)?
+    if bytes.len() != 8 { fail .InvalidEntropy }
+    read_i64_le(bytes, 0)
+}
+
+/// Creates a new session with a cryptographically random 64-bit `session_id`.
+pub fn EncryptedMtp.new(move auth_key: AuthKey, salt: i64) -> EncryptedMtp needs { LibCrypto, std.sys.Random } fails { std.os.Errno, SessionError } {
+    errdefer AuthKey.close(move auth_key)
+    let sid = random_session_id()?
+    EncryptedMtp.new_with_session(move auth_key, salt, sid)
+}
+
+/// Creates a session with an explicit `session_id` (useful for tests/reconnecting an existing session).
+pub fn EncryptedMtp.new_with_session(move auth_key: AuthKey, salt: i64, session_id: i64) -> EncryptedMtp {
+    EncryptedMtp {
+        auth_key: move auth_key,
+        salt: salt,
+        session_id: session_id,
+        last_sent_id: 0u64,
+        sent_content: 0u32,
+        state: SessionState.new([]),
+    }
+}
+
+/// Starts a new session on the same key, for `bad_msg_notification` codes 32 and 33.
+/// Keeps the salts and clock offset. Every request still in flight is forgotten, so
+/// the caller must resend or fail them. On failure the session is unchanged.
+pub fn EncryptedMtp.renew_session(mut m: EncryptedMtp) needs { std.sys.Random } fails { std.os.Errno, SessionError } {
+    m.session_id = random_session_id()?
+    m.last_sent_id = 0
+    m.sent_content = 0
+    m.state = SessionState.new(std.mem.replace(mut m.state.salts, []))
+}
+
+pub fn EncryptedMtp.close(move m: EncryptedMtp) needs { LibCrypto } {
+    let EncryptedMtp {
+        auth_key,
+        salt: _,
+        session_id: _,
+        clock_offset_ns: _,
+        last_sent_id: _,
+        sent_content: _,
+        state: _,
+    } = move m
+    AuthKey.close(move auth_key)
+}
+
+/// Computes a client `msg_id` (`(unix_sec << 32) | frac`, divisible by 4, strictly monotonic).
+priv fn next_client_msg_id(last_id: u64) -> u64 needs { std.sys.Clock } {
+    client_id_at(last_id, std.sys.Clock.wall().ns)
+}
+
+priv fn client_id_at(last_id: u64, ns: i64) -> u64 {
+    let candidate: u64 = if ns > 0i64 {
+        let uns = ns.to_u64()
+        let secs = uns / 1_000_000_000u64
+        let rem_ns = uns % 1_000_000_000u64
+        let frac = ((rem_ns << 32) / 1_000_000_000u64) & 0xffff_fffcu64
+        let nz_frac = if frac == 0u64 { 4u64 } else { frac }
+        (secs << 32) | nz_frac
+    } else {
+        0x6700_0000_0000_0004u64
+    }
+    if candidate > last_id { candidate } else { last_id + 4u64 }
+}
+
+/// Spec-compliant random MTProto 2.0 padding in `[12, 1024]` aligning `inner_len + pad` to 16 bytes.
+priv fn random_padding_len(inner_len: u64) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let base: u64 = 12 + ((16 - ((inner_len + 12) % 16)) % 16)
+    let steps: u64 = 1 + ((1024 - base) / 16)
+    let extra = std.rand.below(steps)?
+    base + 16 * extra
+}
+
+/// The caller keeps the request body until a result, error, or resend event.
+/// A piggybacked request has two possible references in bad_msg_notification.
+priv struct Flight {
+    priv piggybacked: Vec<u64>
+    priv seq: i32
+    priv outer_id: u64
+    priv outer_seq: i32
+    priv ping: Option<i64>
+    priv salts: bool
+}
+
+/// A sent packet no caller is waiting on. The server can still reject it.
+priv struct Standalone {
+    priv id: u64
+    priv seq: i32
+    priv acks: Vec<u64>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct FutureSalt {
+    pub since: i32
+    pub until: i32
+    pub salt: i64
+}
+
+priv struct SessionState {
+    priv flights: Map<u64, Flight>
+    /// Oldest first, at most `MAX_STANDALONE`.
+    priv standalone: Vec<Standalone>
+    priv acks: Vec<u64>
+    priv received_ids: Vec<u64>
+    priv min_window_id: u64
+    priv salts: Vec<FutureSalt>
+}
+
+priv fn SessionState.new(move salts: Vec<FutureSalt>) -> SessionState {
+    SessionState { flights: Map.new(), standalone: [], acks: [], received_ids: [], min_window_id: 0, salts: move salts }
+}
+
+pub fn EncryptedMtp.in_flight(m: EncryptedMtp, id: u64) -> bool {
+    m.state.flights.contains(id)
+}
+
+/// Stops waiting for `id`, so a late result is dropped. Returns whether it was in flight.
+/// The server may still run the request, and can still reject its packet.
+pub fn EncryptedMtp.forget_request(mut m: EncryptedMtp, id: u64) -> bool {
+    let .Some(f) = m.state.flights.remove(id) else { return false }
+    if f.outer_id != id { m.state.track_standalone(id, f.seq, []) }
+    m.state.track_standalone(f.outer_id, f.outer_seq, f.piggybacked)
+    true
+}
+
+priv fn SessionState.track_standalone(mut s: SessionState, id: u64, seq: i32, move acks: Vec<u64>) {
+    if s.standalone.len() >= MAX_STANDALONE { let _ = s.standalone.try_remove(0) }
+    s.standalone.push(Standalone { id: id, seq: seq, acks: move acks })
+}
+
+pub fn EncryptedMtp.pending_acks(m: EncryptedMtp) -> u64 {
+    m.state.acks.len()
+}
+
+priv fn SessionState.salt_at(s: SessionState, now: i64, fallback: i64) -> i64 {
+    let salt = fallback
+    let since: i64 = -1
+    for entry in s.salts {
+        if entry.since.to_i64() <= now && now < entry.until.to_i64() && entry.since.to_i64() > since {
+            since = entry.since.to_i64()
+            salt = entry.salt
+        }
+    }
+    salt
+}
+
+priv fn push_message(mut buf: std.bytes.Bytes, id: u64, seq: i32, body: [u8]) {
+    buf.push_u64_le(id)
+    buf.push_u32_le(seq.to_u32())
+    buf.push_u32_le(body.len().to_u32())
+    buf.push_bytes(body)
+}
+
+priv fn EncryptedMtp.seal_message(mut m: EncryptedMtp, id: u64, seq: i32, salt: i64, body: [u8], mut out: std.bytes.Bytes)
+    needs { LibCrypto, std.sys.Random } fails { CryptoError, SessionError, std.os.Errno } {
+    let pad = random_padding_len(32 + body.len())?
+    let padding = std.sys.Random.bytes(pad)?
+    if padding.len() != pad { fail .InvalidEntropy }
+    let start = out.len()
+    errdefer out.truncate_zeroize(start)
+    out.reserve(56 + body.len() + pad)
+    out.push_bytes(m.auth_key.key_id)
+    out.resize(start + 24, 0)
+    out.push_u64_le(salt.to_u64())
+    out.push_u64_le(m.session_id.to_u64())
+    push_message(mut out, id, seq, body)
+    out.push_bytes(padding)
+    let end = out.len()
+    let mk = m.auth_key.seal(.ClientToServer, mut out.slice_mut(start + 24, end))?
+    out.copy_from_slice(start + 8, mk, 0, 16)
+    m.last_sent_id = id
+    m.salt = salt
+}
+
+// A backward clock correction can cross outstanding request and container IDs.
+priv fn EncryptedMtp.request_id(m: EncryptedMtp, now: i64) -> u64 fails { SessionError } {
+    if m.last_sent_id > std.u64.MAX - 12 { fail .SequenceExhausted }
+    let id = client_id_at(m.last_sent_id, now)
+    // Reserve room for a possible ack and outer envelope. Every live
+    // container starts at its request ID and ends at most eight ticks later.
+    loop {
+        if id > std.u64.MAX - 12 { fail .SequenceExhausted }
+        let overlap = m.state.flights.contains(id) || m.state.flights.contains(id + 4) || m.state.flights.contains(id + 8)
+        let tail = (id >= 4 && m.state.flights.get_view(id - 4) is .Some(a) && a.outer_id >= id)
+            || (id >= 8 && m.state.flights.get_view(id - 8) is .Some(b) && b.outer_id >= id)
+        let sent = m.state.standalone.any { s => s.id >= id && s.id <= id + 8 }
+        if !overlap && !tail && !sent { return id }
+        id += 4
+    }
+}
+
+/// Returns the inner RPC ID, even when the wire envelope is a container.
+pub fn EncryptedMtp.pack_request(mut m: EncryptedMtp, body: [u8], mut out: std.bytes.Bytes) -> u64
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    if body.len() < 4 || body.len() % 4 != 0 || body.len() > DEFAULT_MAX_PAYLOAD - 1080 { fail .InvalidBodyLength }
+    let cid = read_u32_le(body, 0)
+    if cid == CID_MSG_CONTAINER || cid == CID_MSGS_ACK || cid == CID_GZIP_PACKED || cid == CID_MSG_COPY {
+        fail .InvalidBodyLength
+    }
+    if m.sent_content >= 0x3fff_ffffu32 || m.state.flights.len() >= 4096 { fail .SequenceExhausted }
+    let ping: Option<i64> = if cid == CID_PING_DELAY_DISCONNECT || cid == CID_PING {
+        let size: u64 = if cid == CID_PING { 12 } else { 16 }
+        if body.len() != size { fail .InvalidBodyLength }
+        .Some(read_i64_le(body, 4))
+    } else { .None }
+    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
+    let id = m.request_id(now)?
+    let content = ping.is_none()
+    let seq = (m.sent_content * 2).to_i32() + (if content { 1i32 } else { 0i32 })
+    let outer_id = id
+    let outer_seq = seq
+    if m.state.acks.is_empty() {
+        m.seal_message(id, seq, salt, body, mut out)?
+    } else {
+        let ack = m.ack_body()
+        if 40 + body.len() + ack.len() > DEFAULT_MAX_PAYLOAD - 1080 { fail .InvalidBodyLength }
+        let container = std.bytes.Bytes.new()
+        container.push_u32_le(CID_MSG_CONTAINER)
+        container.push_u32_le(2)
+        push_message(mut container, id, seq, body)
+        outer_seq = seq + (seq & 1)
+        push_message(mut container, id + 4, outer_seq, ack.view_of())
+        outer_id = id + 8
+        m.seal_message(outer_id, outer_seq, salt, container.view_of(), mut out)?
+    }
+    if content { m.sent_content += 1 }
+    let _ = m.state.flights.insert(id, Flight {
+        piggybacked: std.mem.replace(mut m.state.acks, []),
+        seq: seq, outer_id: outer_id, outer_seq: outer_seq, ping: ping, salts: cid == CID_GET_FUTURE_SALTS,
+    })
+    id
+}
+
+priv fn EncryptedMtp.ack_body(m: EncryptedMtp) -> std.bytes.Bytes {
+    let ack = std.bytes.Bytes.new()
+    ack.push_u32_le(CID_MSGS_ACK)
+    ack.push_u32_le(CID_VECTOR)
+    ack.push_u32_le(m.state.acks.len().to_u32())
+    for id in m.state.acks { ack.push_u64_le(id) }
+    ack
+}
+
+/// Flush acknowledgements when the caller has no outgoing RPC to piggyback on.
+pub fn EncryptedMtp.flush_acks(mut m: EncryptedMtp, mut out: std.bytes.Bytes) -> bool
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    if m.state.acks.is_empty() { return false }
+    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
+    let ack = m.ack_body()
+    let id = m.request_id(now)?
+    let seq = (m.sent_content * 2).to_i32()
+    m.seal_message(id, seq, salt, ack.view_of(), mut out)?
+    m.state.track_standalone(id, seq, std.mem.replace(mut m.state.acks, []))
+    true
+}
+
+pub fn EncryptedMtp.ping_delay_disconnect(mut m: EncryptedMtp, ping_id: i64, delay: i32, mut out: std.bytes.Bytes) -> u64
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    if delay <= 0 { fail .InvalidBodyLength }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(CID_PING_DELAY_DISCONNECT)
+    body.push_u64_le(ping_id.to_u64())
+    body.push_u32_le(delay.to_u32())
+    m.pack_request(body.view_of(), mut out)?
+}
+
+pub fn EncryptedMtp.pack_pong(mut m: EncryptedMtp, server_id: u64, ping_id: i64, mut out: std.bytes.Bytes)
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { CryptoError, SessionError, std.os.Errno } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(CID_PONG)
+    body.push_u64_le(server_id)
+    body.push_u64_le(ping_id.to_u64())
+    let now = std.sys.Clock.wall().ns.saturating_add(m.clock_offset_ns)
+    let salt = m.state.salt_at(now / 1_000_000_000, m.salt)
+    let id = m.request_id(now)?
+    let seq = (m.sent_content * 2).to_i32()
+    m.seal_message(id, seq, salt, body.view_of(), mut out)?
+    m.state.track_standalone(id, seq, [])
+}
+
+/// Fixed-padding benchmark path. Does not queue RPCs or acknowledgements.
+pub fn EncryptedMtp.pack_request_with_padding(
+    mut m: EncryptedMtp,
+    body: [u8],
+    pad_fill: u8,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { LibCrypto } fails { CryptoError, SessionError } {
+    let blen = body.len()
+    if blen == 0 || blen % 4 != 0 || blen > DEFAULT_MAX_PAYLOAD {
+        fail .InvalidBodyLength
+    }
+    if m.sent_content >= 0x3fff_ffffu32 {
+        fail .SequenceExhausted
+    }
+    let msg_id = if m.last_sent_id == 0u64 { 0x6700_0000_0000_0004u64 } else { m.last_sent_id + 4u64 }
+    let seq = (m.sent_content * 2u32 + 1u32).to_i32()
+    let inner_len = 32 + blen
+    let pad = 16 + (16 - (inner_len % 16))
+    let enc_len = inner_len + pad
+
+    let start = out.len()
+    errdefer out.truncate_zeroize(start)
+    out.reserve(24 + enc_len)
+    out.push_bytes(m.auth_key.key_id)
+    out.resize(start + 24, 0u8)
+    out.push_u64_le(m.salt.to_u64())
+    out.push_u64_le(m.session_id.to_u64())
+    out.push_u64_le(msg_id)
+    out.push_u32_le(seq.to_u32())
+    out.push_u32_le(blen.to_u32())
+    out.push_bytes(body)
+    for i in 0..pad {
+        out.push_byte(pad_fill ^ i.to_u8())
+    }
+
+    let end = out.len()
+    let mk = m.auth_key.seal(.ClientToServer, mut out.slice_mut(start + 24, end))?
+    out.copy_from_slice(start + 8, mk, 0, 16)
+
+    m.last_sent_id = msg_id
+    m.sent_content += 1u32
+    msg_id
+}
+
+/// Decrypts, authenticates, and validates an incoming server MTProto 2.0 packet in place.
+/// Enforces key_id, msg_key, session_id, body/padding bounds, odd server msg_id parity,
+/// and a non-negative sequence number. Replay checks follow authentication.
+priv fn EncryptedMtp.authenticate(
+    mut m: EncryptedMtp,
+    mut packet: [u8],
+) -> Envelope needs { LibCrypto } fails { CryptoError, SessionError } {
+    m.auth_key.open_packet(.ServerToClient, mut packet)?
+
+    let plain_len = packet.len() - 24
+    if plain_len < 48 {
+        fail .InvalidBodyLength
+    }
+    let got_sid = read_i64_le(packet, 24 + 8)
+    if got_sid != m.session_id {
+        fail .WrongSession
+    }
+    let msg_id = read_u64_le(packet, 24 + 16)
+    // Server message IDs must be odd (1 for responses, 3 for other server messages)
+    if (msg_id & 1u64) == 0u64 {
+        fail .BadMessageId
+    }
+    let seq_no = read_i32_le(packet, 24 + 24)
+    let raw_blen = read_i32_le(packet, 24 + 28)
+    if raw_blen < 4 || raw_blen % 4 != 0 {
+        fail .InvalidBodyLength
+    }
+    let blen = raw_blen.to_u64()
+    if 32 + blen > plain_len {
+        fail .InvalidBodyLength
+    }
+    let pad_len = plain_len - (32 + blen)
+    if pad_len < 12 || pad_len > 1024 {
+        fail .InvalidPadding
+    }
+
+    if seq_no < 0 || blen > DEFAULT_MAX_PAYLOAD { fail .InvalidBodyLength }
+    Envelope {
+        msg_id: msg_id,
+        seq_no: seq_no,
+        body_start: 24 + 32,
+        body_end: 24 + 32 + blen,
+    }
+}
+
+priv fn SessionState.remember(mut m: SessionState, msg_id: u64) fails { SessionError } {
+    // Bounded replay protection (allows valid reordering inside the window)
+    if m.received_ids.len() >= MAX_REPLAY_WINDOW && msg_id <= m.min_window_id {
+        fail .Replay
+    }
+    for i in 0..m.received_ids.len() {
+        if m.received_ids[i] == msg_id {
+            fail .Replay
+        }
+    }
+    if m.received_ids.len() >= MAX_REPLAY_WINDOW {
+        // Evict the smallest tracked ID and advance the floor
+        let min_idx: u64 = 0
+        let min_val = m.received_ids[0]
+        for i in 1..m.received_ids.len() {
+            if m.received_ids[i] < min_val {
+                min_val = m.received_ids[i]
+                min_idx = i
+            }
+        }
+        if msg_id <= min_val { fail .Replay }
+        m.min_window_id = min_val
+        m.received_ids[min_idx] = msg_id
+    } else {
+        m.received_ids.push(msg_id)
+    }
+}
+
+/// Low-level envelope API. Use receive() for service dispatch and acknowledgements.
+pub fn EncryptedMtp.open_packet(mut m: EncryptedMtp, mut packet: [u8]) -> Envelope
+    needs { LibCrypto } fails { CryptoError, SessionError } {
+    let env = m.authenticate(mut packet)?
+    m.state.remember(env.msg_id)?
+    env
+}
+
+pub const CID_MSGS_ACK: u32 = 0x62d6_b459
+pub const CID_BAD_SERVER_SALT: u32 = 0xedab_447b
+pub const CID_BAD_MSG_NOTIFICATION: u32 = 0xa7ef_f811
+pub const CID_NEW_SESSION_CREATED: u32 = 0x9ec2_0908
+pub const CID_GET_FUTURE_SALTS: u32 = 0xb921_bd04
+pub const CID_FUTURE_SALTS: u32 = 0xae50_0895
+pub const CID_RPC_ERROR: u32 = 0x2144_ca19
+pub const CID_PING: u32 = 0x7abe_77ec
+pub const CID_PING_DELAY_DISCONNECT: u32 = 0xf342_7b8c
+
+@derive(std.Eq, std.Show)
+pub enum RpcError {
+    FloodWait { seconds: u32 },
+    PhoneMigrate { dc: u32 },
+    FileMigrate { dc: u32 },
+    NetworkMigrate { dc: i32 },
+    UserMigrate { dc: i32 },
+    StatsMigrate { dc: i32 },
+    FloodPremiumWait { seconds: i32 },
+    SlowmodeWait { seconds: i32 },
+    AuthKeyUnregistered,
+    Other { code: i32, message: str },
+}
+
+priv fn rpc_number(message: str, prefix: str) -> Option<u32> {
+    if !message.starts_with(prefix) || message.len() == prefix.len() { return .None }
+    for i in prefix.len()..message.len() {
+        let b = message.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let n = std.num.parse_u64(message[prefix.len()..message.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 0xffff_ffff { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn rpc_i32(message: str, prefix: str) -> Option<i32> {
+    let .Some(n) = rpc_number(message, prefix) else { return .None }
+    if n > 0x7fff_ffff { .None } else { .Some(n.to_i32()) }
+}
+
+pub fn RpcError.parse(code: i32, move message: str) -> RpcError {
+    if message == "AUTH_KEY_UNREGISTERED" { return .AuthKeyUnregistered }
+    if rpc_number(message, "FLOOD_WAIT_") is .Some(n) { return .FloodWait { seconds: n } }
+    if rpc_number(message, "PHONE_MIGRATE_") is .Some(n) { return .PhoneMigrate { dc: n } }
+    if rpc_number(message, "FILE_MIGRATE_") is .Some(n) { return .FileMigrate { dc: n } }
+    if rpc_i32(message, "NETWORK_MIGRATE_") is .Some(n) { return .NetworkMigrate { dc: n } }
+    if rpc_i32(message, "USER_MIGRATE_") is .Some(n) { return .UserMigrate { dc: n } }
+    if rpc_i32(message, "STATS_MIGRATE_") is .Some(n) { return .StatsMigrate { dc: n } }
+    if rpc_i32(message, "FLOOD_PREMIUM_WAIT_") is .Some(n) { return .FloodPremiumWait { seconds: n } }
+    if rpc_i32(message, "SLOWMODE_WAIT_") is .Some(n) { return .SlowmodeWait { seconds: n } }
+    .Other { code: code, message: move message }
+}
+
+pub enum SessionEvent {
+    Result { request_id: u64, body: Vec<u8> },
+    Error { request_id: u64, error: RpcError },
+    Resend { request_id: u64, code: i32 },
+    BadMessage { request_id: u64, code: i32 },
+    Acknowledged { ids: Vec<u64> },
+    NewSession { first_id: u64, unique_id: u64, salt: i64 },
+    FutureSalts { request_id: u64, now: i32, salts: Vec<FutureSalt> },
+    Ping { id: u64, ping_id: i64, disconnect_delay: Option<i32> },
+    Pong { request_id: u64, ping_id: i64 },
+    Message { id: u64, body: Vec<u8> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ServiceError {
+    UnknownRequest { id: u64 },
+    InvalidReference,
+    InvalidSequence,
+    InvalidSalt,
+    AckQueueFull,
+}
+
+/// Staged state is bounded and stores only request metadata. No nested failure
+/// can consume an RPC, change the clock or advance the replay window.
+priv struct Incoming {
+    priv state: SessionState
+    priv events: Vec<SessionEvent>
+    priv salt: i64
+    priv offset: i64
+    priv last_id: u64
+    priv wall: i64
+    priv budget: u64
+    /// Something in the batch answers a packet we sent, so its server time is current.
+    priv correlated: bool = false
+}
+
+priv fn Incoming.take_request(mut b: Incoming, id: u64) -> Flight fails { ServiceError } {
+    let .Some(f) = b.state.flights.remove(id) else { fail .UnknownRequest { id: id } }
+    b.correlated = true
+    f
+}
+
+/// Sets the clock offset from a trusted server message ID.
+priv fn Incoming.sync_clock(mut b: Incoming, id: u64) {
+    let secs = (id >> 32).to_i64()
+    let ns = ((id & 0xffff_ffff) * 1_000_000_000) >> 32
+    b.offset = (secs * 1_000_000_000 + ns.to_i64()).saturating_sub(b.wall)
+}
+
+priv fn Incoming.now_s(b: Incoming) -> i64 {
+    b.wall.saturating_add(b.offset) / 1_000_000_000
+}
+
+priv fn Incoming.queue_ack(mut b: Incoming, id: u64) fails { ServiceError } {
+    if b.state.acks.len() >= 4096 { fail .AckQueueFull }
+    b.state.acks.push(id)
+}
+
+priv fn Incoming.reject(mut b: Incoming, id: u64, cid: u32, mut c: TlCursor, body: [u8])
+    fails { TlError, ServiceError } {
+    let bad = c.read_u64(body)?
+    let seq = c.read_i32(body)?
+    let code = c.read_i32(body)?
+    let request: Option<u64> = if b.state.flights.contains(bad) { .Some(bad) } else { .None }
+    if request.is_none() {
+        for key in b.state.flights.keys_view() {
+            if b.state.flights.get_view(key) is .Some(f) && f.outer_id == bad {
+                request = .Some(key)
+                break
+            }
+        }
+    }
+    let lost: Vec<u64> = []
+    if request is .Some(request_id) {
+        let f = b.take_request(request_id)?
+        if seq != (if bad == request_id { f.seq } else { f.outer_seq }) { fail .InvalidSequence }
+        // Rejection of the outer envelope also rejected its msgs_ack.
+        if bad != request_id { lost = f.piggybacked }
+    } else {
+        let .Some(at) = b.state.standalone.find_index { s => s.id == bad } else { fail .UnknownRequest { id: bad } }
+        let .Some(s) = b.state.standalone.try_remove(at) else { fail .UnknownRequest { id: bad } }
+        if seq != s.seq { fail .InvalidSequence }
+        b.correlated = true
+        lost = s.acks
+    }
+    for ack in lost { b.queue_ack(ack)? }
+    if cid == CID_BAD_SERVER_SALT {
+        if code != 48 { fail .InvalidSalt }
+        b.salt = c.read_i64(body)?
+        b.state.salts.clear()
+    } else if code == 16 || code == 17 {
+        b.sync_clock(id)
+        // A too-high client ID would otherwise pin all subsequent sends in the future.
+        if code == 17 { b.last_id = id & 0xffff_ffff_ffff_fffc }
+    } else {
+        if request is .Some(request_id) { b.events.push(.BadMessage { request_id: request_id, code: code }) }
+        return
+    }
+    if request is .Some(request_id) { b.events.push(.Resend { request_id: request_id, code: code }) }
+}
+
+priv fn Incoming.future_salts(mut b: Incoming, mut c: TlCursor, body: [u8]) fails { TlError, ServiceError } {
+    let req = c.read_u64(body)?
+    let now = c.read_i32(body)?
+    let (count, cap) = c.begin_vec(body, false, 16)?
+    if count > 64 { fail .InvalidSalt }
+    let salts = Vec.with_capacity<FutureSalt>(cap)
+    for _ in 0..count {
+        // vector<future_salt> is bare at both levels.
+        let since = c.read_i32(body)?
+        let until = c.read_i32(body)?
+        let salt = c.read_i64(body)?
+        if since >= until { fail .InvalidSalt }
+        salts.push(FutureSalt { since: since, until: until, salt: salt })
+    }
+    if !b.state.flights.contains(req) { return }
+    let f = b.take_request(req)?
+    if !f.salts { fail .InvalidReference }
+    b.state.salts = salts.clone()
+    b.salt = b.state.salt_at(now.to_i64(), b.salt)
+    b.events.push(.FutureSalts { request_id: req, now: now, salts: move salts })
+}
+
+priv fn Incoming.dispatch(mut b: Incoming, id: u64, seq: i32, body: [u8], nested: bool, rpc: Option<u64>, depth: u32)
+    fails { TlError, SessionError, ServiceError } {
+    check_tl_body(body.len(), 4)?
+    let limits = TlLimits { max_decompressed_bytes: b.budget, max_gzip_depth: 2 - depth }
+    let c = TlCursor.with_limits(limits)
+    let cid = c.peek_u32(body)?
+    if cid == CID_GZIP_PACKED {
+        let raw: Vec<u8> = []
+        let _ = c.unpack_gzip_into(body, mut raw)?
+        c.expect_eof(body)?
+        b.budget -= raw.len()
+        b.dispatch(id, seq, raw, nested, rpc, depth + 1)?
+        return
+    }
+    if cid == CID_MSG_CONTAINER {
+        if nested || rpc.is_some() { fail .NestedContainer }
+        if seq % 2 != 0 { fail .InvalidSequence }
+        if body.len() < 8 || read_u32_le(body, 4) > MAX_CONTAINER_ENTRIES { fail .InvalidBodyLength }
+        let entries = c.read_msg_container(body)?
+        c.expect_eof(body)?
+        for e in entries {
+            let mid = e.msg_id.to_u64()
+            if mid >= id || mid % 2 == 0 { fail .BadMessageId }
+            if e.seq_no < 0 || e.seq_no > seq { fail .InvalidSequence }
+            let inner = e.body.bytes(body)?
+            check_tl_body(inner.len(), 4)?
+            // A fresh container can redeliver old messages. Only the replay window filters them.
+            if (try b.state.remember(mid)).is_err() {
+                if e.seq_no % 2 != 0 && read_u32_le(inner, 0) != CID_MSGS_ACK { b.queue_ack(mid)? }
+                continue
+            }
+            b.dispatch(mid, e.seq_no, inner, true, .None, depth)?
+        }
+        return
+    }
+    let _ = c.read_u32(body)?
+    if rpc is .Some(req) {
+        let f = b.take_request(req)?
+        if cid == CID_RPC_ERROR {
+            let code = c.read_i32(body)?
+            let message = c.read_str(body)?
+            c.expect_eof(body)?
+            b.events.push(.Error { request_id: req, error: RpcError.parse(code, move message) })
+        } else {
+            if f.ping.is_some() || f.salts || cid == CID_RPC_RESULT { fail .InvalidReference }
+            b.events.push(.Result { request_id: req, body: body.to_vec() })
+        }
+        return
+    }
+    if seq % 2 != 0 {
+        if cid == CID_MSGS_ACK { fail .InvalidSequence }
+        b.queue_ack(id)?
+    }
+    match cid {
+        CID_RPC_RESULT => {
+            let req = c.read_u64(body)?
+            check_tl_body(body.len() - c.pos(), 4)?
+            // Already answered or forgotten. The ack above stops the server repeating it.
+            if !b.state.flights.contains(req) { return }
+            b.dispatch(id, seq, body[c.pos()..body.len()], nested, .Some(req), depth)?
+            return
+        }
+        CID_MSGS_ACK => {
+            let (count, cap) = c.begin_vec(body, true, 8)?
+            let ids = Vec.with_capacity<u64>(cap)
+            for _ in 0..count {
+                let ack_id = c.read_u64(body)?
+                // pack_request assigns the container ID eight above the inner request ID.
+                if !b.correlated {
+                    b.correlated = b.state.flights.contains(ack_id)
+                        || (ack_id >= 8 && b.state.flights.get_view(ack_id - 8) is .Some(f) && f.outer_id == ack_id)
+                        || b.state.standalone.any { s => s.id == ack_id }
+                }
+                ids.push(ack_id)
+            }
+            b.events.push(.Acknowledged { ids: move ids })
+        }
+        CID_BAD_SERVER_SALT | CID_BAD_MSG_NOTIFICATION => b.reject(id, cid, mut c, body)?
+        CID_NEW_SESSION_CREATED => {
+            let first = c.read_u64(body)?
+            let unique = c.read_u64(body)?
+            b.salt = c.read_i64(body)?
+            b.state.salts.clear()
+            b.events.push(.NewSession { first_id: first, unique_id: unique, salt: b.salt })
+        }
+        CID_FUTURE_SALTS => b.future_salts(mut c, body)?
+        CID_PING | CID_PING_DELAY_DISCONNECT => {
+            let ping = c.read_i64(body)?
+            let delay: Option<i32> = if cid == CID_PING { .None } else { .Some(c.read_i32(body)?) }
+            b.events.push(.Ping { id: id, ping_id: ping, disconnect_delay: delay })
+        }
+        CID_PONG => {
+            let req = c.read_u64(body)?
+            let ping = c.read_i64(body)?
+            if b.state.flights.contains(req) {
+                let f = b.take_request(req)?
+                if f.ping != .Some(ping) { fail .InvalidReference }
+                b.events.push(.Pong { request_id: req, ping_id: ping })
+            }
+        }
+        _ => {
+            b.events.push(.Message { id: id, body: body.to_vec() })
+            return
+        }
+    }
+    c.expect_eof(body)?
+}
+
+/// Authenticate once, validate the entire batch, then publish events in wire order.
+pub fn EncryptedMtp.receive(mut m: EncryptedMtp, mut packet: [u8]) -> Vec<SessionEvent>
+    needs { LibCrypto, std.sys.Clock } fails { CryptoError, SessionError, ServiceError, TlError } {
+    let env = m.authenticate(mut packet)?
+    let batch = Incoming {
+        state: m.state.clone(), events: [], salt: m.salt, offset: m.clock_offset_ns,
+        last_id: m.last_sent_id, wall: std.sys.Clock.wall().ns, budget: DEFAULT_MAX_PAYLOAD,
+    }
+    batch.state.remember(env.msg_id)?
+    batch.dispatch(env.msg_id, env.seq_no, packet[env.body_start..env.body_end], false, .None, 0)?
+    // A reply to our own packet can't come from the future: our clock is slow. A 16/17
+    // notification has already repaired it. Only the envelope must be fresh.
+    let sent = (env.msg_id >> 32).to_i64()
+    if batch.correlated && sent > batch.now_s() + 30 { batch.sync_clock(env.msg_id) }
+    let now = batch.now_s()
+    if sent < now - 300 || sent > now + 30 {
+        fail .BadMessageId
+    }
+    let Incoming { state, events, salt, offset, last_id, .. } = move batch
+    m.state = move state
+    m.salt = salt
+    m.clock_offset_ns = offset
+    m.last_sent_id = last_id
+    events
+}
+
+/// Builds a valid server-side MTProto 2.0 encrypted packet (`x = 8`) using an `AuthKey`.
+pub fn build_server_packet(mut auth_key: AuthKey, payload: [u8]) -> Vec<u8> needs { LibCrypto } fails { CryptoError } {
+    let pad = 16 + (16 - (payload.len() % 16))
+    let body = Vec.with_capacity<u8>(payload.len() + pad)
+    for i in 0..payload.len() {
+        body.push(payload[i])
+    }
+    for _ in 0..pad {
+        body.push(0x3cu8)
+    }
+    let mk = auth_key.seal(.ServerToClient, mut body)?
+    let out = std.bytes.Bytes.with_capacity(24 + body.len())
+    out.push_bytes(auth_key.key_id)
+    out.push_bytes(mk)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a server packet using the quarantined pure-Blood backend (for pure-Blood microbenchmarks).
+pub fn build_server_packet_pure(pk: blueblood.unaudited.PureKey, payload: [u8]) -> Vec<u8> {
+    let pad = 16 + (16 - (payload.len() % 16))
+    let body = Vec.with_capacity<u8>(payload.len() + pad)
+    for i in 0..payload.len() {
+        body.push(payload[i])
+    }
+    for _ in 0..pad {
+        body.push(0x3cu8)
+    }
+    let mk = pk.seal(.ServerToClient, mut body)
+    let out = std.bytes.Bytes.with_capacity(24 + body.len())
+    out.push_bytes(pk.key_id)
+    out.push_bytes(mk)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Offline `127.0.0.1` TCP loopback microbenchmark: `rounds` encrypted MTProto 2.0 RPC round-trips.
+/// Every request gets a clock-based message ID and fresh random padding.
+/// `use_pure`: `false` = hardware AES-NI / AWS-LC EVP `AuthKey`, `true` = `blueblood.unaudited.PureKey`.
+pub fn run_tcp_loopback(
+    raw_key: [u8; 256],
+    rounds: u64,
+    use_pure: bool,
+) -> (u64, u64) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, TransportError, CryptoError, StreamError, SessionError } {
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let dial_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: port,
+    }
+
+    let srv_ak = AuthKey.from_bytes(raw_key)?
+    let expected_kid = srv_ak.key_id
+    let reply_body = Vec.filled<u8>(64, 0x42u8)
+    let srv_pkt_res = try build_server_packet(mut srv_ak, reply_body)
+    AuthKey.close(move srv_ak)
+    let srv_pkt = match move srv_pkt_res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+
+    let framed_reply = std.bytes.Bytes.with_capacity(4 + srv_pkt.len())
+    framed_reply.push_u32_le(srv_pkt.len().to_u32())
+    framed_reply.push_bytes(srv_pkt)
+    let reply_vec = std.bytes.Bytes.into_vec(move framed_reply)
+
+    let elapsed_ns: u64 = 0
+    let checksum: u64 = 0
+    let server_failed = false
+
+    scope {
+        let srv = fork {
+            let conn = std.sys.Net.accept(listener) catch { _ => fail TransportError.BadHeader }
+            defer std.sys.Net.close_quiet(move conn)
+            let rx = std.bytes.Bytes.with_capacity(4096)
+
+            // Read 4-byte Intermediate init tag safely
+            recv_at_least(conn, mut rx, 4, 4096) catch { _ => fail TransportError.BadHeader }
+            if read_u32_le(rx.view_of(), 0) != 0xeeee_eeeeu32 {
+                fail TransportError.BadHeader
+            }
+            rx.consume(4)
+
+            for _ in 0..rounds {
+                let frame = recv_intermediate_frame(conn, mut rx, DEFAULT_MAX_PAYLOAD) catch { _ => fail TransportError.BadHeader }
+                let .Some(sp) = frame else {
+                    fail TransportError.BadHeader
+                }
+                // 24B header + 32B inner header + 16B request + at least 12B padding, in whole blocks
+                if sp.end - sp.start < 88 || !std.crypto.ct_eq(rx.view_of()[sp.start..sp.start + 8], expected_kid) {
+                    fail TransportError.BadHeader
+                }
+                rx.consume(sp.next_offset)
+                send_all(conn, reply_vec) catch { _ => fail TransportError.BadHeader }
+            }
+        }
+        errdefer std.tasks.Task.cancel(move srv)
+
+        let cli = Connection.new(std.sys.Net.connect(dial_addr, .None)?, .Intermediate)
+        defer Connection.close(move cli)
+        let req_tl = std.bytes.Bytes.new()
+        encode_users_get_self(mut req_tl)
+        let req_bytes = std.bytes.Bytes.into_vec(move req_tl)
+
+        let pkt_buf = std.bytes.Bytes.with_capacity(512)
+
+        if !use_pure {
+            let cli_ak = AuthKey.from_bytes(raw_key)?
+            let mtp = EncryptedMtp.new_with_session(move cli_ak, 0x1122_3344_5566_7788i64, 0x0102_0304_0506_0708i64)
+            defer EncryptedMtp.close(move mtp)
+
+            let t0 = std.perf.now_ns()
+            for _ in 0..rounds {
+                pkt_buf.clear()
+                let id = mtp.pack_request(req_bytes, mut pkt_buf)?
+                cli.send_frame(pkt_buf.view_of())?
+
+                let .Some(sp) = connection_recv_span(mut cli)? else {
+                    fail .UnexpectedEof { have: 0, need: 4 }
+                }
+                mtp.auth_key.open_packet(.ServerToClient, mut cli.rx.slice_mut(sp.start, sp.end))?
+                checksum = checksum.wrapping_add(cli.rx.byte(sp.start + 24).to_u64())
+                cli.rx.consume(sp.next_offset)
+                // The canned reply carries no request ID to match.
+                let _ = mtp.forget_request(id)
+            }
+            elapsed_ns = std.perf.now_ns() - t0
+        } else {
+            let pk = blueblood.unaudited.PureKey.from_bytes(raw_key)?
+            defer blueblood.unaudited.PureKey.close(move pk)
+            let msg_id: u64 = 0
+            let seq: u32 = 0u32
+
+            let t0 = std.perf.now_ns()
+            for _ in 0..rounds {
+                pkt_buf.clear()
+                msg_id = next_client_msg_id(msg_id)
+                seq += 2u32
+                let inner_len = 32 + req_bytes.len()
+                let pad = random_padding_len(inner_len)?
+                let enc_len = inner_len + pad
+                pkt_buf.reserve(24 + enc_len)
+                pkt_buf.push_bytes(pk.key_id)
+                pkt_buf.resize(24, 0u8)
+                pkt_buf.push_u64_le(0x1122_3344_5566_7788u64)
+                pkt_buf.push_u64_le(0x0102_0304_0506_0708u64)
+                pkt_buf.push_u64_le(msg_id)
+                pkt_buf.push_u32_le(seq - 1u32)
+                pkt_buf.push_u32_le(req_bytes.len().to_u32())
+                pkt_buf.push_bytes(req_bytes)
+                pkt_buf.push_bytes(std.sys.Random.bytes(pad)?)
+                let mk = pk.seal(.ClientToServer, mut pkt_buf.slice_mut(24, 24 + enc_len))
+                pkt_buf.copy_from_slice(8, mk, 0, 16)
+
+                cli.send_frame(pkt_buf.view_of())?
+
+                let .Some(sp) = connection_recv_span(mut cli)? else {
+                    fail .UnexpectedEof { have: 0, need: 4 }
+                }
+                pk.open_packet(.ServerToClient, mut cli.rx.slice_mut(sp.start, sp.end))?
+                checksum = checksum.wrapping_add(cli.rx.byte(sp.start + 24).to_u64())
+                cli.rx.consume(sp.next_offset)
+            }
+            elapsed_ns = std.perf.now_ns() - t0
+        }
+
+        // Propagate any server task error cleanly after `srv` is consumed
+        let joined = std.tasks.Task.join(move srv)
+        if joined is .Err(_) {
+            server_failed = true
+        }
+    }
+    if server_failed {
+        fail .BadHeader
+    }
+
+    (elapsed_ns, checksum)
+}
+
+// ============================================================================
+// Session & Replay Invariant Tests
+// ============================================================================
+
+test "EncryptedMtp packs with random padding, opens valid server packet, and rejects replay/wrong session" {
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        let raw: [u8; 256] = [0x33u8; 256]
+        let srv_ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move srv_ak)
+
+        let mtp = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0x1122_3344_5566_7788i64)?
+        defer EncryptedMtp.close(move mtp)
+
+        let req = std.bytes.Bytes.new()
+        encode_users_get_self(mut req)
+        let pkt = std.bytes.Bytes.new()
+        let mid1 = mtp.pack_request(req.view_of(), mut pkt)?
+        let mid2 = mtp.pack_request(req.view_of(), mut pkt)?
+        assert mid2 > mid1 && (mid1 & 3u64) == 0u64 && (mid2 & 3u64) == 0u64
+
+        // Build a valid server response with matching session_id and odd msg_id
+        let plain_srv = std.bytes.Bytes.new()
+        plain_srv.push_u64_le(mtp.salt.to_u64())
+        plain_srv.push_u64_le(mtp.session_id.to_u64())
+        plain_srv.push_u64_le(0x6700_0000_0000_0001u64)
+        plain_srv.push_u32_le(1u32)
+        plain_srv.push_u32_le(4u32)
+        plain_srv.push_u32_le(CID_PONG)
+        let srv_pkt = build_server_packet(mut srv_ak, plain_srv.view_of())?
+
+        let copy1 = srv_pkt.clone()
+        let env = mtp.open_packet(mut copy1)?
+        assert env.msg_id == 0x6700_0000_0000_0001u64
+        assert read_u32_le(copy1, env.body_start) == CID_PONG
+
+        // Exact replay must fail with SessionError.Replay
+        let copy2 = srv_pkt.clone()
+        let got_replay = try {
+            let _ = mtp.open_packet(mut copy2)?
+            false
+        } catch {
+            SessionError.Replay => true
+            SessionError.InvalidBodyLength => false
+            SessionError.InvalidPadding => false
+            SessionError.WrongSession => false
+            SessionError.BadMessageId => false
+            SessionError.SequenceExhausted => false
+            SessionError.InvalidEntropy => false
+            CryptoError.InvalidLength => false
+            CryptoError.AuthKeyMismatch => false
+            CryptoError.MessageKeyMismatch => false
+            CryptoError.Backend => false
+        }
+        assert got_replay
+
+        // Wrong session_id must fail with SessionError.WrongSession
+        let wrong_sid = std.bytes.Bytes.new()
+        wrong_sid.push_u64_le(mtp.salt.to_u64())
+        wrong_sid.push_u64_le((mtp.session_id + 1i64).to_u64())
+        wrong_sid.push_u64_le(0x6700_0000_0000_0003u64)
+        wrong_sid.push_u32_le(3u32)
+        wrong_sid.push_u32_le(4u32)
+        wrong_sid.push_u32_le(CID_PONG)
+        let bad_srv = build_server_packet(mut srv_ak, wrong_sid.view_of())?
+        let got_wrong_sid = try {
+            let _ = mtp.open_packet(mut bad_srv)?
+            false
+        } catch {
+            SessionError.WrongSession => true
+            SessionError.InvalidBodyLength => false
+            SessionError.InvalidPadding => false
+            SessionError.BadMessageId => false
+            SessionError.Replay => false
+            SessionError.SequenceExhausted => false
+            SessionError.InvalidEntropy => false
+            CryptoError.InvalidLength => false
+            CryptoError.AuthKeyMismatch => false
+            CryptoError.MessageKeyMismatch => false
+            CryptoError.Backend => false
+        }
+        assert got_wrong_sid
+    }
+}
+
+priv fn server_message(mut ak: AuthKey, sid: i64, salt: i64, id: u64, seq: i32, body: [u8]) -> Vec<u8>
+    needs { LibCrypto } fails { CryptoError } {
+    let plain = std.bytes.Bytes.new()
+    plain.push_u64_le(salt.to_u64())
+    plain.push_u64_le(sid.to_u64())
+    push_message(mut plain, id, seq, body)
+    build_server_packet(mut ak, plain.view_of())?
+}
+
+/// Copy only at a persistence boundary. The caller must wipe the linear record.
+pub fn EncryptedMtp.export_dc(m: EncryptedMtp, dc_id: i32, endpoints: Vec<DcEndpoint>) -> StoredDc
+    needs { LibCrypto } fails { CryptoError } {
+    let bytes = Vec.filled<u8>(256, 0)
+    let status = LibCrypto.store_key_bytes(m.auth_key.raw, mut bytes.items.slice_mut(0, 256))
+    let key = std.crypto.Secret.new(move bytes)
+    errdefer std.crypto.Secret.wipe(move key)
+    check_status(status)?
+    StoredDc { dc_id: dc_id, endpoints: endpoints.clone(), auth_key: move key,
+        salt: m.salt, clock_offset_ns: m.clock_offset_ns }
+}

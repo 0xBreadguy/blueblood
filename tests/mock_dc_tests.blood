@@ -1,0 +1,678 @@
+namespace blueblood
+
+// ============================================================================
+// A scripted Telegram: DC 1, 2 and 4 on 127.0.0.1, for the end-to-end tests.
+//
+// One task plays a list of `MockStep`s in order. Each step names a DC, the method it expects and
+// how to answer, so a request out of order, on the wrong DC or under the wrong salt ends the test.
+// Everything between steps is the server's own business: accepting connections, the 2048-bit key
+// exchange, `initConnection`, acknowledgements and hang-ups.
+//
+// The wire handling is written from the server's half of the spec. Packets go through the
+// reference `PureKey` codec and the preamble through `PureCtr256`, never the client's own code.
+// ============================================================================
+
+priv const MOCK_DCS: [i32; 3] = [1, 2, 4]
+priv const MOCK_PQ: u64 = 2804275833720261793
+/// g^x for the password "234567" under SRP_SALT1 and SRP_SALT2. From Python's hashlib and pow().
+priv const MOCK_SRP_V: str = "5c6a703044a44c22babe5f578e00badcba2e34edbc75ff161976c9bd164a231ba6f842633a7aa6be742ed2a67ae999cfa4ff9bbf9bb0825ec45fcc4c87544b01d66fe67fc8e07f16bc3bf63c93f7f6d193147e0567dae8e2fa7f25e335d7d2199186496df55490c371373c312055368796a3a649c39b66075ae2d57f559641a1c8a0cbf215ec02739ec16e9eb09c7c91bc89db027f5abfc55af50dbbf3eeacecd2c248966541cc75de0b063e9c437abde2f4212e2c7282c7c32c2c79ac8ec72ab73011e0e77f1214228be6f72c9df40776ed9b6b1215aa3ffbe715168ff7a4b9d841e2a0ef4647e7153809776ee08fd882d64e3e56f20bc78923252e22804dbf"
+
+/// What went wrong on the server's side of a test.
+@derive(std.Eq, std.Show)
+priv struct MockError { why: str }
+
+@derive(std.Eq, std.Show)
+priv enum MockAnswer {
+    /// An encoded result.
+    Body { tl: Vec<u8> },
+    Error { code: i32, message: str },
+    /// `bad_server_salt`. Every later request must carry the new salt.
+    NewSalt,
+    /// The connection drops before any answer.
+    HangUp,
+    /// `account.getPassword`, with a fresh B under this ID.
+    SrpChallenge { id: i64 },
+    /// `auth.checkPassword`, against the last challenge.
+    SrpCheck,
+    /// Stores one uploaded part.
+    SavePart,
+    /// Serves the requested range of `MockCloud.file`. Needs an authorized key.
+    FilePart,
+    /// `auth.exportAuthorization`, with a fresh token.
+    Export,
+    /// `auth.importAuthorization`, which must present the exported token here.
+    Import,
+}
+
+@derive(std.Eq, std.Show)
+priv struct MockStep {
+    dc: i32
+    /// The constructor of the expected request.
+    cid: u32
+    answer: MockAnswer
+    /// An `Updates` object pushed right after the answer.
+    push: Option<Vec<u8>> = .None
+    /// Announces `new_session_created` before the answer.
+    new_session: bool = false
+}
+
+priv fn step(dc: i32, cid: u32, move answer: MockAnswer) -> MockStep {
+    MockStep { dc: dc, cid: cid, answer: move answer }
+}
+
+/// One scripted request as it arrived.
+@derive(std.Eq, std.Show)
+priv struct MockSeen { dc: i32, body: Vec<u8> }
+
+/// What the server saw, for the test to check afterwards.
+priv struct MockLog {
+    seen: Vec<MockSeen>
+    /// The DC of each key exchange, in order.
+    handshakes: Vec<i32>
+    /// The DC of each `initConnection`, in order.
+    inits: Vec<i32>
+    uploaded: Vec<u8>
+}
+
+/// The bodies of every request for `cid`, in order.
+priv fn log_requests(l: MockLog, cid: u32) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in l.seen { if read_u32_le(s.body, 0) == cid { out.push(s.body.clone()) } }
+    out
+}
+
+priv struct MockCloud {
+    ports: Vec<u16>
+    file: Vec<u8>
+}
+
+/// Opens every DC. The listeners travel in a channel, since a fork can't borrow a list of them.
+priv fn mock_cloud(file_len: u64, listeners: std.sync.Channel<std.os.Fd>) -> MockCloud needs { std.sys.Net } fails { std.sys.IoError } {
+    let cloud = MockCloud { ports: [], file: std.rand.stream_bytes(5, file_len) }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+    for _ in MOCK_DCS {
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        cloud.ports.push(std.sys.Net.local_port(fd) ?? 0)
+        if move listeners.try_send(move fd) is .Err(.Full { item } | .Closed { item }) { std.sys.Net.close_quiet(move item) }
+    }
+    cloud
+}
+
+priv fn close_listeners(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// A client that knows only the address of `home`. The rest must come from `help.getConfig`.
+priv fn mock_client_config(cloud: MockCloud, home: i32, store_path: str) -> ClientConfig needs { LibCrypto } fails { AuthError } {
+    let e: [u8; 3] = [1, 0, 1]
+    let at = mock_index(home) ?? 0
+    ClientConfig {
+        api_id: 17, api_hash: "mock-hash", system_version: "test", app_version: "1",
+        transport: .Intermediate, obfuscated: true,
+        store_path: .Some(store_path.clone()), store_key: .Some([0x6b; 32]),
+        dc_endpoints: [DcEndpoint { dc_id: home, ip: "127.0.0.1", port: cloud.ports[at],
+            is_v6: false, media_only: false, tcpo_only: false }],
+        server_keys: [RsaPublicKey.new(auth_test_hex(TEST_RSA_N), e)?],
+    }
+}
+
+priv fn mock_index(dc: i32) -> Option<u64> {
+    for i in 0..MOCK_DCS.len() { if MOCK_DCS[i] == dc { return .Some(i) } }
+    .None
+}
+
+/// Runs an infallible encoder into fresh bytes.
+priv fn mock_tl(f: (mut std.bytes.Bytes) -> Result<(), TlError>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let result = f(mut out)
+    assert result == .Ok(())
+    out.into_vec()
+}
+
+// ----------------------------------------------------------------------------
+// One connection: obfuscated Intermediate framing
+// ----------------------------------------------------------------------------
+
+priv linear struct MockLink {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    from_client: blueblood.unaudited.PureCtr256
+    to_client: blueblood.unaudited.PureCtr256
+}
+
+priv fn mock_link(listener: std.os.Fd) -> MockLink needs { std.sys.Net } fails { MockError } {
+    let fd = std.sys.Net.accept(listener) catch { _ => fail MockError { why: "accept" } }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    recv_at_least(fd, mut head, 64, 64) catch { _ => fail MockError { why: "short preamble" } }
+    let raw = head.view_of()[0..64].to_vec()
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    let back_key: [u8; 32] = [0; 32]
+    let back_iv: [u8; 16] = [0; 16]
+    // The way back uses bytes 8..56 in reverse.
+    for i in 0..32 {
+        key[i] = raw[8 + i]
+        back_key[i] = raw[55 - i]
+    }
+    for i in 0..16 {
+        iv[i] = raw[40 + i]
+        back_iv[i] = raw[23 - i]
+    }
+    let from_client = blueblood.unaudited.PureCtr256.new(key, iv)
+    from_client.apply(mut raw)
+    if read_u32_le(raw, 56) != 0xeeee_eeee { fail MockError { why: "not an obfuscated Intermediate preamble" } }
+    head.consume(64)
+    let extra = head.len()
+    from_client.apply(mut head.slice_mut(0, extra))
+    MockLink { fd: move fd, rx: move head, from_client: move from_client,
+        to_client: blueblood.unaudited.PureCtr256.new(back_key, back_iv) }
+}
+
+priv fn close_link(move l: MockLink) needs { std.sys.Net } {
+    let MockLink { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// `.None` once the client has gone.
+priv fn mock_recv(mut l: MockLink) -> Option<Vec<u8>> needs { std.sys.Net } {
+    loop {
+        if l.rx.len() >= 4 {
+            let n = read_u32_le(l.rx.view_of(), 0).to_u64()
+            if l.rx.len() >= 4 + n {
+                let frame = l.rx.view_of()[4..4 + n].to_vec()
+                l.rx.consume(4 + n)
+                return .Some(move frame)
+            }
+        }
+        let start = l.rx.len()
+        let n = std.sys.Net.recv_upto(l.fd, mut l.rx, 65536) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+        l.from_client.apply(mut l.rx.slice_mut(start, start + n))
+    }
+}
+
+priv fn mock_send(mut l: MockLink, payload: [u8]) needs { std.sys.Net } fails { MockError } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_le(payload.len().to_u32())
+    wire.push_bytes(payload)
+    let n = wire.len()
+    l.to_client.apply(mut wire.slice_mut(0, n))
+    std.sys.Net.send(l.fd, wire.view_of()) catch { _ => fail MockError { why: "send" } }
+}
+
+// ----------------------------------------------------------------------------
+// One DC: its key, salt and sessions
+// ----------------------------------------------------------------------------
+
+priv linear struct MockDc {
+    id: i32
+    link: Option<MockLink>
+    key: Option<blueblood.unaudited.PureKey>
+    salt: i64 = 0
+    /// Whose account the key belongs to.
+    user: i64 = 0
+    last_id: u64 = 0
+    content: i32 = 0
+}
+
+priv fn close_dc(move d: MockDc) needs { std.sys.Net } {
+    let MockDc { link, key, .. } = move d
+    if move link is .Some(l) { close_link(move l) }
+    if move key is .Some(k) { blueblood.unaudited.PureKey.close(move k) }
+}
+
+/// One request, unwrapped from its container.
+priv struct MockCall {
+    sid: i64
+    id: u64
+    seq: i32
+    /// What a `bad_server_salt` must name.
+    outer_id: u64
+    outer_seq: i32
+    salt: i64
+    body: Vec<u8>
+}
+
+priv fn mock_plain(body: [u8]) -> Vec<u8> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    pack_unencrypted(mut out, next_client_msg_id(0) | 1, body)
+    out.into_vec()
+}
+
+priv fn oops(why: str) -> MockError { MockError { why: why.clone() } }
+
+priv fn mock_sha1(data: [u8]) -> Vec<u8> needs { LibCrypto } fails { MockError } {
+    let h: [u8; 20] = [0; 20]
+    sha1_into(data, mut h) catch { _ => fail oops("sha1") }
+    h.to_vec()
+}
+
+priv fn mock_sha256(data: [u8]) -> Vec<u8> needs { LibCrypto } fails { MockError } {
+    let h: [u8; 32] = [0; 32]
+    sha256_into(data, mut h) catch { _ => fail oops("sha256") }
+    h.to_vec()
+}
+
+priv fn mock_pow(base: [u8], exp: [u8], modulus: [u8]) -> Vec<u8> needs { LibCrypto } fails { MockError } {
+    let out = Vec.filled<u8>(256, 0)
+    mod_exp(base, exp, modulus, mut out) catch { _ => fail oops("modexp") }
+    out
+}
+
+priv fn mock_join(parts: [[u8]]) -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    for p in parts { all.push_bytes(p) }
+    all.into_vec()
+}
+
+/// The next handshake request, checked down to its nonces. Returns the rest of its body.
+priv fn mock_auth_body(mut l: MockLink, cid: u32, nonces: [u8]) -> Vec<u8> needs { std.sys.Net } fails { MockError } {
+    let .Some(p) = mock_recv(mut l) else { fail oops("client left during the key exchange") }
+    if p.len() < 56 || read_u64_le(p, 0) != 0 || read_u32_le(p, 16).to_u64() != p.len() - 20 { fail oops("bad plain envelope") }
+    if read_u32_le(p, 20) != cid || p.slice(24, 56) != nonces.to_vec() { fail oops("unexpected handshake request") }
+    p.slice(56, p.len())
+}
+
+/// Answers a whole key exchange, starting from its first packet, and installs the key.
+priv fn mock_handshake(mut d: MockDc, mut l: MockLink, first: Vec<u8>)
+    needs { std.sys.Net, std.sys.Clock, LibCrypto } fails { MockError, TlError } {
+    if first.len() != 40 || read_u32_le(first, 20) != 0xbe7e_8ef1 { fail oops("expected req_pq_multi") }
+    let server_nonce = std.rand.stream_bytes(900 + d.id.to_u64(), 16)
+    let nonces = mock_join([first.slice(24, 40), server_nonce])
+    let e: [u8; 3] = [1, 0, 1]
+    let n = auth_test_hex(TEST_RSA_N)
+    let key = RsaPublicKey.new(n, e) catch { _ => fail oops("test RSA key") }
+    let res = std.bytes.Bytes.new()
+    res.push_u32_le(0x0516_2463)
+    res.push_bytes(nonces)
+    let pq = std.bytes.Bytes.new()
+    pq.push_u64_be(MOCK_PQ)
+    write_tl_bytes(mut res, pq.view_of())?
+    res.push_u32_le(CID_VECTOR)
+    res.push_u32_le(1)
+    res.push_u64_le(key.fingerprint)
+    mock_send(mut l, mock_plain(res.view_of()))?
+
+    // req_DH_params: undo RSA_PAD to learn new_nonce.
+    let req = mock_auth_body(mut l, 0xd712_e4be, nonces)?
+    let c = TlCursor.new()
+    let _ = c.read_bytes_span(req)?
+    let _ = c.read_bytes_span(req)?
+    if c.read_u64(req)? != key.fingerprint { fail oops("wrong RSA fingerprint") }
+    let enc = c.read_bytes_span(req)?
+    let block = mock_pow(req.view_of()[enc.start..enc.end], auth_test_hex(TEST_RSA_D), n)?
+    let temp = mock_sha256(block.view_of()[32..256])?
+    for i in 0..32 { temp[i] = temp[i] ^ block[i] }
+    let zero: [u8; 32] = [0; 32]
+    ige_decrypt(temp, zero, mut block.items.slice_mut(32, 256)) catch { _ => fail oops("RSA_PAD") }
+    let inner: Vec<u8> = []
+    for i in 0..192 { inner.push(block[223 - i]) }
+    if mock_sha256(mock_join([temp, inner]))? != block.slice(224, 256) { fail oops("RSA_PAD hash") }
+    let ic = TlCursor.new()
+    if ic.read_u32(inner)? != 0xa9f5_5f95 { fail oops("expected p_q_inner_data_dc") }
+    for _ in 0..3 { let _ = ic.read_bytes_span(inner)? }
+    let at = ic.pos()
+    if inner.slice(at, at + 32) != nonces { fail oops("inner nonces") }
+    let new_nonce = inner.slice(at + 32, at + 64)
+    if read_i32_le(inner, at + 64) != d.id { fail oops("the client named another DC") }
+
+    // server_DH_params_ok, encrypted under the key both sides derive from the nonces.
+    let prime = auth_test_hex(TEST_DH_PRIME)
+    let a = std.rand.stream_bytes(700 + d.id.to_u64(), 256)
+    let tmp = mock_join([
+        mock_sha1(mock_join([new_nonce, server_nonce]))?,
+        mock_sha1(mock_join([server_nonce, new_nonce]))?,
+        mock_sha1(mock_join([new_nonce, new_nonce]))?,
+        new_nonce.slice(0, 4),
+    ])
+    let dh = std.bytes.Bytes.new()
+    dh.push_u32_le(0xb589_0dba)
+    dh.push_bytes(nonces)
+    dh.push_u32_le(3)
+    write_tl_bytes(mut dh, prime)?
+    write_tl_bytes(mut dh, mock_pow([3], a, prime)?)?
+    dh.push_u32_le((std.sys.Clock.wall().ns / 1_000_000_000).to_u32())
+    let answer = mock_join([mock_sha1(dh.view_of())?, dh.view_of().to_vec()])
+    while answer.len() % 16 != 0 { answer.push(0x77) }
+    let size = answer.len()
+    ige_encrypt(tmp.view_of()[0..32], tmp.view_of()[32..64], mut answer.items.slice_mut(0, size)) catch { _ => fail oops("IGE") }
+    let ok = std.bytes.Bytes.new()
+    ok.push_u32_le(0xd0e8_075c)
+    ok.push_bytes(nonces)
+    write_tl_bytes(mut ok, answer)?
+    mock_send(mut l, mock_plain(ok.view_of()))?
+
+    // set_client_DH_params.
+    let set = mock_auth_body(mut l, 0xf504_5f1f, nonces)?
+    let sc = TlCursor.new()
+    let sealed = sc.read_bytes_span(set)?
+    let plain = set.slice(sealed.start, sealed.end)
+    let plain_len = plain.len()
+    ige_decrypt(tmp.view_of()[0..32], tmp.view_of()[32..64], mut plain.items.slice_mut(0, plain_len)) catch { _ => fail oops("IGE") }
+    if read_u32_le(plain, 20) != 0x6643_b654 || plain.slice(24, 56) != nonces { fail oops("client_DH_inner_data") }
+    let gc = TlCursor.new()
+    let rest = plain.view_of()[64..plain_len]
+    let g_b = gc.read_bytes_span(rest)?
+    if mock_sha1(plain.view_of()[20..64 + gc.pos()])? != plain.slice(0, 20) { fail oops("client_DH_inner_data hash") }
+    let auth_key = mock_pow(rest[g_b.start..g_b.end], a, prime)?
+    let proof = mock_sha1(mock_join([new_nonce, [1], mock_sha1(auth_key)?.slice(0, 8)]))?
+    let done = std.bytes.Bytes.new()
+    done.push_u32_le(0x3bcb_f734)
+    done.push_bytes(nonces)
+    done.push_bytes(proof.view_of()[4..20])
+    mock_send(mut l, mock_plain(done.view_of()))?
+    d.salt = read_i64_le(new_nonce, 0) ^ read_i64_le(server_nonce, 0)
+    d.user = 0
+    let made = blueblood.unaudited.PureKey.from_bytes(auth_key) catch { _ => fail oops("auth key length") }
+    if move std.mem.replace(mut d.key, .Some(move made)) is .Some(old) { blueblood.unaudited.PureKey.close(move old) }
+}
+
+priv fn MockDc.keep(mut d: MockDc, move l: MockLink) needs { std.sys.Net } {
+    if move std.mem.replace(mut d.link, .Some(move l)) is .Some(old) { close_link(move old) }
+}
+
+/// The next RPC on this DC, across reconnects. Key exchanges happen along the way.
+priv fn mock_call(mut d: MockDc, listener: std.os.Fd, mut log: MockLog) -> MockCall
+    needs { std.sys.Net, std.sys.Clock, LibCrypto } fails { MockError } {
+    loop {
+        let l = match move std.mem.replace(mut d.link, .None) {
+            .Some(l) => move l
+            .None => mock_link(listener)?
+        }
+        let .Some(p) = mock_recv(mut l) else {
+            close_link(move l)
+            continue
+        }
+        if read_u64_le(p, 0) == 0 {
+            let result: Option<str> = try { mock_handshake(mut d, mut l, p)?; .None } catch {
+                MockError { why } => .Some(why)
+                e => .Some("handshake TL: $e")
+            }
+            d.keep(move l)
+            if result is .Some(why) { fail oops("DC ${d.id}: $why") }
+            log.handshakes.push(d.id)
+            continue
+        }
+        d.keep(move l)
+        let .Some(k) = d.key else { fail oops("DC ${d.id}: encrypted packet before any key exchange") }
+        k.open_packet(.ClientToServer, mut p) catch { e => fail oops("DC ${d.id}: $e") }
+        let outer_id = read_u64_le(p, 40)
+        let outer_seq = read_i32_le(p, 48)
+        let at: u64 = if read_u32_le(p, 56) == CID_MSG_CONTAINER { 64 } else { 40 }
+        // The client only ever batches one request with its acknowledgements, request first.
+        if read_u32_le(p, at + 16) == CID_MSGS_ACK { continue }
+        let n = read_u32_le(p, at + 12).to_u64()
+        return MockCall { salt: read_i64_le(p, 24), sid: read_i64_le(p, 32), id: read_u64_le(p, at), seq: read_i32_le(p, at + 8),
+            outer_id: outer_id, outer_seq: outer_seq, body: p.slice(at + 16, at + 16 + n) }
+    }
+}
+
+/// Seals one server message. Replies use `kind` 1 and pushes 3, the low bits of a server ID.
+priv fn MockDc.message(mut d: MockDc, sid: i64, kind: u64, content: bool, body: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { MockError } {
+    d.last_id = next_client_msg_id(d.last_id)
+    let plain = std.bytes.Bytes.new()
+    plain.push_u64_le(d.salt.to_u64())
+    plain.push_u64_le(sid.to_u64())
+    push_message(mut plain, d.last_id | kind, d.content * 2 + (if content { 1i32 } else { 0i32 }), body)
+    if content { d.content += 1 }
+    let .Some(k) = d.key else { fail oops("no key") }
+    let packet = build_server_packet_pure(k, plain.view_of())
+    let .Some(l) = std.mem.replace(mut d.link, .None) else { fail oops("no connection") }
+    let sent = try mock_send(mut l, packet)
+    d.keep(move l)
+    if sent is .Err(e) { fail e }
+}
+
+priv fn MockDc.result(mut d: MockDc, call: MockCall, tl: [u8]) needs { std.sys.Net, std.sys.Clock } fails { MockError } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(CID_RPC_RESULT)
+    body.push_u64_le(call.id)
+    body.push_bytes(tl)
+    d.message(call.sid, 1, true, body.view_of())?
+}
+
+// ----------------------------------------------------------------------------
+// The server's half of SRP, on 256-byte big-endian numbers
+// ----------------------------------------------------------------------------
+
+priv fn srv_add(a: [u8], b: [u8], p: [u8]) -> Vec<u8> {
+    let sum = Vec.filled<u8>(256, 0)
+    let carry: u32 = 0
+    for j in 0..256 {
+        let i = 255 - j
+        let t = a[i].to_u32() + b[i].to_u32() + carry
+        sum[i] = (t & 0xff).to_u8()
+        carry = t >> 8
+    }
+    if carry == 0 && std.bytes.cmp(sum, p) is .Less { return sum }
+    let borrow: u32 = 0
+    for j in 0..256 {
+        let i = 255 - j
+        let t = 256 + sum[i].to_u32() - p[i].to_u32() - borrow
+        sum[i] = (t & 0xff).to_u8()
+        borrow = 1 - (t >> 8)
+    }
+    sum
+}
+
+priv fn srv_mul(a: [u8], b: [u8], p: [u8]) -> Vec<u8> {
+    let r = Vec.filled<u8>(256, 0)
+    for byte in b {
+        for shift in 0..8 {
+            r = srv_add(r, r, p)
+            if (byte.to_u64() >> (7 - shift)) & 1 == 1 { r = srv_add(r, a, p) }
+        }
+    }
+    r
+}
+
+priv struct MockSrp { id: i64, b: Vec<u8>, public: Vec<u8> }
+
+/// B = k*v + g^b.
+priv fn srv_challenge(id: i64) -> MockSrp needs { LibCrypto } fails { MockError } {
+    let p = auth_test_hex(TEST_DH_PRIME)
+    let g = Vec.filled<u8>(256, 0)
+    g[255] = 3
+    let k = Vec.filled<u8>(224, 0)
+    k.append_copy(mock_sha256(mock_join([p, g]))?)
+    let b = std.rand.stream_bytes(id.to_u64(), 256)
+    let public = srv_add(srv_mul(auth_test_hex(MOCK_SRP_V), k, p), mock_pow([3], b, p)?, p)
+    MockSrp { id: id, b: b, public: public }
+}
+
+/// S = (A * v^u)^b, and M1 as the client must have computed it.
+priv fn srv_accepts(s: MockSrp, a: [u8], m1: [u8]) -> bool needs { LibCrypto } fails { MockError } {
+    let p = auth_test_hex(TEST_DH_PRIME)
+    let g = Vec.filled<u8>(256, 0)
+    g[255] = 3
+    let u = mock_sha256(mock_join([a.to_vec(), s.public]))?
+    let shared = mock_pow(srv_mul(a, mock_pow(auth_test_hex(MOCK_SRP_V), u, p)?, p), s.b, p)?
+    let mixed = mock_sha256(p)?
+    let hg = mock_sha256(g)?
+    for i in 0..32 { mixed[i] = mixed[i] ^ hg[i] }
+    let want = mock_sha256(mock_join([mixed, mock_sha256(auth_test_hex(SRP_SALT1))?, mock_sha256(auth_test_hex(SRP_SALT2))?,
+        a.to_vec(), s.public, mock_sha256(shared)?]))?
+    want == m1.to_vec()
+}
+
+// ----------------------------------------------------------------------------
+// The script
+// ----------------------------------------------------------------------------
+
+priv const MOCK_USER: i64 = 4242
+
+priv fn mock_authorization() -> blueblood.tl.AuthAuthorization {
+    .AuthAuthorizationData(blueblood.tl.AuthAuthorizationData {
+        setup_password_required: false, otherwise_relogin_days: .None, tmp_sessions: .None, future_auth_token: .None,
+        user: make_test_user(MOCK_USER, .Some(990_042), false),
+    })
+}
+
+priv fn mock_config(this_dc: i32, ports: Vec<u16>) -> blueblood.tl.Config {
+    // A CDN is never a place to log in, so the client must ignore it.
+    let media = mock_option(4, 1, false)
+    media.media_only = true
+    let secret = mock_option(4, 1, false)
+    secret.secret = .Some([1])
+    let options: Vec<blueblood.tl.DcOption> = [mock_option(203, 1, true), media, secret]
+    for i in 0..ports.len() { options.push(mock_option(MOCK_DCS[i], ports[i], false)) }
+    blueblood.tl.Config {
+        default_p2p_contacts: false, preload_featured_stickers: false, revoke_pm_inbox: false, blocked_mode: false,
+        force_try_ipv6: false, date: 1000, expires: 2000, test_mode: false, this_dc: this_dc, dc_options: move options,
+        dc_txt_domain_name: "", chat_size_max: 200, megagroup_size_max: 200000, forwarded_count_max: 100,
+        online_update_period_ms: 0, offline_blur_timeout_ms: 0, offline_idle_timeout_ms: 0, online_cloud_timeout_ms: 0,
+        notify_cloud_delay_ms: 0, notify_default_delay_ms: 0, push_chat_period_ms: 0, push_chat_limit: 0,
+        edit_time_limit: 0, revoke_time_limit: 0, revoke_pm_time_limit: 0, rating_e_decay: 0, stickers_recent_limit: 0,
+        channels_read_media_period: 0, tmp_sessions: .None, call_receive_timeout_ms: 0, call_ring_timeout_ms: 0,
+        call_connect_timeout_ms: 0, call_packet_timeout_ms: 0, me_url_prefix: "", autoupdate_url_prefix: .None,
+        gif_search_username: .None, venue_search_username: .None, img_search_username: .None, static_maps_provider: .None,
+        caption_length_max: 0, message_length_max: 0, webfile_dc_id: 4, suggested_lang_code: .None, lang_pack_version: .None,
+        base_lang_pack_version: .None, reactions_default: .None, autologin_token: .None,
+    }
+}
+
+priv fn mock_option(id: i32, port: u16, cdn: bool) -> blueblood.tl.DcOption {
+    blueblood.tl.DcOption { ipv6: false, media_only: false, tcpo_only: false, cdn: cdn, static: false, this_port_only: false,
+        id: id, ip_address: "127.0.0.1", port: port.to_i32(), secret: .None }
+}
+
+/// Unwraps `invokeWithLayer(233, initConnection(...))` and answers `help.getConfig`.
+priv fn mock_init_reply(mut d: MockDc, call: MockCall, ports: Vec<u16>)
+    needs { std.sys.Net, std.sys.Clock } fails { MockError } {
+    let body = call.body.view_of()
+    let wrapped = body.len() > 28 && read_u32_le(body, 0) == 0xda9b_0d0d && read_i32_le(body, 4) == 233
+        && read_u32_le(body, 8) == blueblood.tl.CID_InitConnection && read_i32_le(body, 16) == 17
+    if !wrapped { fail oops("wrong initConnection") }
+    if read_u32_le(body, body.len() - 4) != blueblood.tl.CID_HelpGetConfig { fail oops("initConnection must wrap help.getConfig") }
+    let config = mock_config(d.id, ports)
+    d.result(call, mock_tl { mut out => try blueblood.tl.HelpGetConfig.encode_result(config, mut out) })?
+}
+
+/// Plays `script` in order, then waits for the client to hang up.
+priv fn mock_serve(cloud: MockCloud, listeners: std.sync.Channel<std.os.Fd>, script: Vec<MockStep>) -> MockLog
+    needs { std.sys.Net, std.sys.Clock, LibCrypto } fails { MockError } {
+    let doors = Vec.new_linear<std.os.Fd>()
+    defer doors.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in MOCK_DCS {
+        let .Ok(fd) = listeners.try_recv() else { fail oops("no listener") }
+        doors.push_linear(move fd)
+    }
+    let dcs = Vec.new_linear<MockDc>()
+    defer dcs.drain_with { move d => close_dc(move d) }
+    for id in MOCK_DCS { dcs.push_linear(MockDc { id: id, link: .None, key: .None }) }
+    let log = MockLog { seen: [], handshakes: [], inits: [], uploaded: [] }
+    let srp = MockSrp { id: 0, b: [], public: [] }
+    let token: Vec<u8> = []
+    for n in 0..script.len() {
+        let s = script[n]
+        let at = mock_index(s.dc) ?? 0
+        play(mut dcs[at], cloud, doors[at], s, mut log, mut srp, mut token) catch {
+            MockError { why } => fail oops("step $n, DC ${s.dc}: $why")
+            e => fail oops("step $n, DC ${s.dc}: $e")
+        }
+    }
+    for i in 0..dcs.len() {
+        if move std.mem.replace(mut dcs[i].link, .None) is .Some(l) {
+            while mock_recv(mut l).is_some() {}
+            close_link(move l)
+        }
+    }
+    log
+}
+
+priv fn play(mut d: MockDc, cloud: MockCloud, door: std.os.Fd, s: MockStep, mut log: MockLog, mut srp: MockSrp, mut token: Vec<u8>)
+    needs { std.sys.Net, std.sys.Clock, LibCrypto } fails { MockError, TlError } {
+    let call = loop {
+        let c = mock_call(mut d, door, mut log)?
+        if read_u32_le(c.body, 0) != blueblood.tl.CID_InvokeWithLayer || s.cid == blueblood.tl.CID_InvokeWithLayer { break c }
+        if c.salt != d.salt { fail oops("initConnection under a stale salt") }
+        mock_init_reply(mut d, c, cloud.ports)?
+        log.inits.push(d.id)
+    }
+    let cid = read_u32_le(call.body, 0)
+    if cid != s.cid { fail oops("expected method ${s.cid}, got $cid") }
+    if call.salt != d.salt { fail oops("request under a stale salt") }
+    log.seen.push(MockSeen { dc: d.id, body: call.body.clone() })
+    if s.new_session {
+        let note = std.bytes.Bytes.new()
+        note.push_u32_le(CID_NEW_SESSION_CREATED)
+        note.push_u64_le(call.id)
+        note.push_u64_le(7)
+        note.push_u64_le(d.salt.to_u64())
+        d.message(call.sid, 3, true, note.view_of())?
+    }
+    let c = TlCursor.new()
+    match s.answer {
+        .Body { tl } => {
+            if cid == blueblood.tl.CID_AuthImportBotAuthorization { d.user = MOCK_USER }
+            if cid == blueblood.tl.CID_AuthLogOut { d.user = 0 }
+            d.result(call, tl)?
+        }
+        .Error { code, message } => {
+            let tl = std.bytes.Bytes.new()
+            tl.push_u32_le(CID_RPC_ERROR)
+            tl.push_u32_le(code.to_u32())
+            write_tl_str(mut tl, message)?
+            d.result(call, tl.view_of())?
+        }
+        .NewSalt => {
+            d.salt = d.salt ^ 0x5a5a
+            let note = std.bytes.Bytes.new()
+            note.push_u32_le(CID_BAD_SERVER_SALT)
+            note.push_u64_le(call.outer_id)
+            note.push_u32_le(call.outer_seq.to_u32())
+            note.push_u32_le(48)
+            note.push_u64_le(d.salt.to_u64())
+            d.message(call.sid, 1, false, note.view_of())?
+        }
+        .HangUp => { if move std.mem.replace(mut d.link, .None) is .Some(l) { close_link(move l) } }
+        .SrpChallenge { id } => {
+            srp = srv_challenge(id)?
+            let algo = blueblood.tl.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow {
+                salt1: auth_test_hex(SRP_SALT1), salt2: auth_test_hex(SRP_SALT2), g: 3, p: auth_test_hex(TEST_DH_PRIME),
+            }
+            let account = make_test_account_password(true, .Some(id),
+                .Some(.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(move algo)))
+            account.srp_B = .Some(srp.public.clone())
+            d.result(call, mock_tl { mut out => try blueblood.tl.AccountGetPassword.encode_result(account, mut out) })?
+        }
+        .SrpCheck => {
+            let req = blueblood.tl.AuthCheckPassword.decode(mut c, call.body)?
+            let .InputCheckPasswordSRPData(proof) = req.password else { fail oops("empty SRP proof") }
+            if proof.srp_id != srp.id { fail oops("proof for challenge ${proof.srp_id}") }
+            if !srv_accepts(srp, proof.A, proof.M1)? { fail oops("the SRP proof is wrong") }
+            d.user = MOCK_USER
+            d.result(call, mock_tl { mut out => try blueblood.tl.AuthCheckPassword.encode_result(mock_authorization(), mut out) })?
+        }
+        .SavePart => {
+            let req = blueblood.tl.UploadSaveFilePart.decode(mut c, call.body)?
+            log.uploaded.append_copy(req.bytes)
+            d.result(call, mock_tl { mut out => try blueblood.tl.UploadSaveFilePart.encode_result(true, mut out) })?
+        }
+        .FilePart => {
+            let req = blueblood.tl.UploadGetFile.decode(mut c, call.body)?
+            if d.user == 0 { fail oops("upload.getFile without an account") }
+            let from = std.num.min(req.offset.to_u64(), cloud.file.len())
+            let to = std.num.min(from + req.limit.to_u64(), cloud.file.len())
+            let part = blueblood.tl.UploadFile.UploadFileData(blueblood.tl.UploadFileData {
+                r#type: .StorageFilePartial(blueblood.tl.StorageFilePartial {}), mtime: 0, bytes: cloud.file.slice(from, to),
+            })
+            d.result(call, mock_tl { mut out => try blueblood.tl.UploadGetFile.encode_result(part, mut out) })?
+        }
+        .Export => {
+            if d.user == 0 { fail oops("export without an account") }
+            token = std.rand.stream_bytes(call.id, 64)
+            let auth = blueblood.tl.AuthExportedAuthorization { id: d.user, bytes: token.clone() }
+            d.result(call, mock_tl { mut out => try blueblood.tl.AuthExportAuthorization.encode_result(auth, mut out) })?
+        }
+        .Import => {
+            let req = blueblood.tl.AuthImportAuthorization.decode(mut c, call.body)?
+            if req.id != MOCK_USER || req.bytes != token { fail oops("import with a foreign token") }
+            d.user = req.id
+            d.result(call, mock_tl { mut out => try blueblood.tl.AuthImportAuthorization.encode_result(mock_authorization(), mut out) })?
+        }
+    }
+    if s.push is .Some(update) { d.message(call.sid, 3, true, update)? }
+}

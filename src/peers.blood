@@ -1,0 +1,186 @@
+namespace blueblood
+
+// ============================================================================
+// Peer Access-Hash Cache & TL InputPeer Resolution
+// ============================================================================
+
+/// Maps a TL `Peer` to a `PeerKey`.
+pub fn peer_to_key(peer: blueblood.tl.Peer) -> PeerKey {
+    match peer {
+        .PeerUser(p) => PeerKey { kind: .User, id: p.user_id }
+        .PeerChat(p) => PeerKey { kind: .Chat, id: p.chat_id }
+        .PeerChannel(p) => PeerKey { kind: .Channel, id: p.channel_id }
+    }
+}
+
+/// Access-hash cache backed by a SipHash-keyed `SecureMap` (server-controlled IDs).
+/// Invariant: a `min: true` entry never overwrites an existing full (`min: false`) entry.
+pub struct PeerCache {
+    priv entries: std.SecureMap<PeerKey, PeerHash>
+}
+
+pub fn PeerCache.new() -> PeerCache needs { std.sys.Random } fails { std.sys.IoError } {
+    PeerCache { entries: std.SecureMap.new<PeerKey, PeerHash>()? }
+}
+
+pub fn PeerCache.from_entries(entries: [PeerHash]) -> PeerCache needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = PeerCache.new()?
+    for h in entries {
+        let _ = cache.insert(h)
+    }
+    cache
+}
+
+pub fn PeerCache.get(c: PeerCache, key: PeerKey) -> Option<PeerHash> {
+    c.entries.get_cloned(key)
+}
+
+/// Forgets every peer, for a logout.
+pub fn PeerCache.clear(mut c: PeerCache) {
+    c.entries.clear()
+}
+
+/// Inserts or upgrades a peer hash. Returns `true` iff the cache changed.
+/// Basic chats (`PeerKind.Chat`) require no access hash and are stored with `access_hash = 0, min = false`.
+/// Never overwrites an existing full hash (`min == false`) with a `min == true` entry.
+pub fn PeerCache.insert(mut c: PeerCache, h: PeerHash) -> bool {
+    let entry = if h.key.kind == .Chat {
+        PeerHash { key: h.key, access_hash: 0, min: false }
+    } else {
+        h
+    }
+    if c.get(entry.key) is .Some(existing) {
+        if !existing.min && entry.min {
+            return false
+        }
+        if existing == entry {
+            return false
+        }
+    }
+    c.entries.insert(entry.key, entry)
+    true
+}
+
+/// Ingests TL `User` records, returning newly inserted or upgraded `PeerHash` entries.
+pub fn PeerCache.ingest_users(mut c: PeerCache, users: [blueblood.tl.User]) -> Vec<PeerHash> {
+    let changed: Vec<PeerHash> = []
+    for u in users {
+        match u {
+            .UserData(d) => {
+                if d.access_hash is .Some(ah) {
+                    let h = PeerHash {
+                        key: PeerKey { kind: .User, id: d.id },
+                        access_hash: ah,
+                        min: d.min,
+                    }
+                    if c.insert(h) {
+                        changed.push(h)
+                    }
+                }
+            }
+            .UserEmpty(_) => {}
+        }
+    }
+    changed
+}
+
+/// Ingests TL `Chat` records (basic chats, channels, communities), returning newly inserted or upgraded entries.
+pub fn PeerCache.ingest_chats(mut c: PeerCache, chats: [blueblood.tl.Chat]) -> Vec<PeerHash> {
+    let changed: Vec<PeerHash> = []
+    for ch in chats {
+        match ch {
+            .ChatData(d) => {
+                let h = PeerHash {
+                    key: PeerKey { kind: .Chat, id: d.id },
+                    access_hash: 0,
+                    min: false,
+                }
+                if c.insert(h) {
+                    changed.push(h)
+                }
+            }
+            .ChatForbidden(d) => {
+                let h = PeerHash {
+                    key: PeerKey { kind: .Chat, id: d.id },
+                    access_hash: 0,
+                    min: false,
+                }
+                if c.insert(h) {
+                    changed.push(h)
+                }
+            }
+            .Channel(d) => {
+                if d.access_hash is .Some(ah) {
+                    let h = PeerHash {
+                        key: PeerKey { kind: .Channel, id: d.id },
+                        access_hash: ah,
+                        min: d.min,
+                    }
+                    if c.insert(h) {
+                        changed.push(h)
+                    }
+                }
+            }
+            .ChannelForbidden(d) => {
+                let h = PeerHash {
+                    key: PeerKey { kind: .Channel, id: d.id },
+                    access_hash: d.access_hash,
+                    min: false,
+                }
+                if c.insert(h) {
+                    changed.push(h)
+                }
+            }
+            .Community(d) => {
+                if d.access_hash is .Some(ah) {
+                    let h = PeerHash {
+                        key: PeerKey { kind: .Channel, id: d.id },
+                        access_hash: ah,
+                        min: d.min,
+                    }
+                    if c.insert(h) {
+                        changed.push(h)
+                    }
+                }
+            }
+            .CommunityForbidden(d) => {
+                if d.access_hash is .Some(ah) {
+                    let h = PeerHash {
+                        key: PeerKey { kind: .Channel, id: d.id },
+                        access_hash: ah,
+                        min: false,
+                    }
+                    if c.insert(h) {
+                        changed.push(h)
+                    }
+                }
+            }
+            .ChatEmpty(_) => {}
+        }
+    }
+    changed
+}
+
+priv fn PeerCache.full_hash(c: PeerCache, key: PeerKey) -> i64 fails { ClientError } {
+    if c.get(key) is .Some(h) && !h.min { return h.access_hash }
+    fail .MissingPeer { key: key }
+}
+
+/// Resolves a `PeerKey` into a TL `InputPeer`. Basic `PeerKind.Chat` needs no cached access hash.
+pub fn PeerCache.input_peer(c: PeerCache, key: PeerKey) -> blueblood.tl.InputPeer fails { ClientError } {
+    match key.kind {
+        .Chat => .InputPeerChat(blueblood.tl.InputPeerChat { chat_id: key.id })
+        .User => {
+            .InputPeerUser(blueblood.tl.InputPeerUser { user_id: key.id, access_hash: c.full_hash(key)? })
+        }
+        .Channel => {
+            .InputPeerChannel(blueblood.tl.InputPeerChannel { channel_id: key.id, access_hash: c.full_hash(key)? })
+        }
+    }
+}
+
+/// Resolves a channel ID into a TL `InputChannel`.
+pub fn PeerCache.input_channel(c: PeerCache, channel_id: i64) -> blueblood.tl.InputChannel fails { ClientError } {
+    let key = PeerKey { kind: .Channel, id: channel_id }
+    .InputChannelData(blueblood.tl.InputChannelData { channel_id: channel_id, access_hash: c.full_hash(key)? })
+}

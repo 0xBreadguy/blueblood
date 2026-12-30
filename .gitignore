@@ -1,0 +1,23 @@
+# Build artifacts
+/bin_default
+/bin_tuned
+/blueblood
+/libblueblood.so
+/libblueblood.dylib
+/blueblood.h
+/target/
+/bench/rust_grammers/target/
+/bench/measure_rss
+/bench/measure_rss.c
+/bench/results*.json
+/.blood/
+__pycache__/
+*.pyc
+.venv/
+
+# Local session files & credentials
+*.session
+*.session.lock
+*.session.bak
+.env
+.env.*

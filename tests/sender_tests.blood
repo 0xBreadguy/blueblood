@@ -1,0 +1,748 @@
+namespace blueblood
+
+test "retry deadlines saturate, cap and stop" {
+    let p = RetryPolicy { base_backoff_ns: 5, max_backoff_ns: 15, max_reconnect_attempts: 3 }
+    assert p.retry_at_ns(7, 0) == .Some(12)
+    assert p.retry_at_ns(7, 1) == .Some(17)
+    assert p.retry_at_ns(7, 2) == .Some(22)
+    assert p.retry_at_ns(7, 3) == .None
+    assert p.retry_at_ns(std.u64.MAX, 1) == .Some(std.u64.MAX)
+    assert p.flood_until_ns(7, .SlowmodeWait { seconds: -1 }) == .None
+    assert p.flood_until_ns(7, .FloodPremiumWait { seconds: 60 }) == .Some(60_000_000_007)
+}
+
+priv fn pool_cfg() -> ClientConfig {
+    ClientConfig { api_id: 123, api_hash: "", system_version: "test", app_version: "1",
+        transport: .Full, obfuscated: false, dc_endpoints: [] }
+}
+
+priv fn test_job(replies: std.sync.Channel<Result<Vec<u8>, InvokeError>>, replay: Replay, tag: u8) -> Job {
+    Job { reply: replies.sink(), target: .Home, replay: replay, body: [tag, 2, 3, 4] }
+}
+
+test "sender rewraps rejected initialization and gates app requests" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x41; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0)?
+        defer EncryptedMtp.close(move m)
+        let k = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move k)
+        let body = init_query(pool_cfg())?
+        let s = Sender.new(2, RetryPolicy {}, body)
+        defer Sender.close(move s)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move replies)
+        s.enqueue(test_job(replies, .Safe, 1))
+        let out: Vec<Vec<u8>> = []
+        let acked = false
+        let req: Option<u64> = .None
+        s.reset_timers(10)
+        s.on_timer(mut m, .Initializing, mut req, 10, mut out)?
+        let first = req ?? 0
+        let bad = std.bytes.Bytes.new()
+        bad.push_u32_le(CID_BAD_SERVER_SALT)
+        bad.push_u64_le(first)
+        bad.push_u32_le(1)
+        bad.push_u32_le(48)
+        bad.push_u64_le(42)
+        let packet = server_message(mut k, m.session_id, 0, first + 1, 0, bad.view_of())?
+        for e in move m.receive(mut packet)? {
+            s.on_event(mut m, mut acked, mut req, move e, 11, mut out)?
+        }
+        s.on_timer(mut m, .Initializing, mut req, 11, mut out)?
+        assert m.salt == 42 && !acked && out.len() == 2 && (req ?? 0) > first
+        assert s.jobs[0].wire.is_none()
+        for b in mut out {
+            k.open_packet(.ClientToServer, mut b)?
+            assert read_u32_le(b, 56) == blueblood.tl.CID_InvokeWithLayer
+            assert read_i32_le(b, 60) == TL_LAYER
+            assert read_u32_le(b, 64) == blueblood.tl.CID_InitConnection
+            assert b.slice(56, 56 + s.init_body.len()) == s.init_body
+        }
+        assert s.next_deadline_ns(.Initializing, req) == .Some(s.ping_at)
+    }
+}
+
+priv fn empty_session() -> SessionSnapshot {
+    SessionSnapshot { home_dc: 2, user_id: 0, dcs: Vec.new_linear<StoredDc>(), peers: [], updates: .None }
+}
+
+test "owned pool cancels queued and pending callers" {
+    provide { std.sys.Host, LibCrypto, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let q = std.sync.Channel.new<Command>(8)
+        let updates = std.sync.Channel.new<UpdateNotice>(1)
+        defer std.sync.Channel.release(move updates)
+        let sink = updates.sink()
+        defer std.sync.Sink.release(move sink)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(2)
+        defer std.sync.Channel.release(move replies)
+        let cmds = Vec.new_linear<Command>()
+        cmds.push_linear(.Invoke { job: test_job(replies, .Once, 1) })
+        cmds.push_linear(.Shutdown)
+        cmds.push_linear(.Invoke { job: test_job(replies, .Safe, 2) })
+        cmds.drain_with { move cmd =>
+            match move q.try_send(move cmd) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => Command.cancel_with(move item, .Transport)
+            }
+        }
+        let result = run_pool_owned(pool_cfg(), empty_session(), move q, sink, stop.token(), .None)?
+        SessionSnapshot.close(move result)
+        for _ in 0..2 { assert replies.recv()? == .Err(.Closed) }
+    }
+}
+
+// Force a short real TCP write followed by WouldBlock on alternate calls.
+// This exercises offsets independent of the host's TCP send-buffer size.
+priv layer ShortWrites: std.sys.Net needs { std.sys.Net } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if calls.fetch_add(1, .Relaxed) % 2 == 1 { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        let end = std.num.min(from + 7, tx.len())
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(tx.view_of()[from..end])
+        std.sys.Net.send_from(fd, part, 0)?
+    }
+    ..
+}
+
+test "partial nonblocking writes and fragmented reads preserve full and CTR streams" {
+    provide { std.sys.Host, LibCrypto } {
+        for kind in [TransportKind.Full, TransportKind.Intermediate] {
+            provide { ShortWrites } {
+                let (a, b) = local_pair()?
+                let tx = {
+                    errdefer std.sys.Net.close_quiet(move b)
+                    if kind == .Full { Connection.from_nonblocking(move a, kind)? }
+                    else { Connection.obfuscated_nonblocking(move a, kind)? }
+                }
+                defer Connection.close(move tx)
+                let one = Vec.filled<u8>(88, 35)
+                let two = Vec.filled<u8>(40, 62)
+                {
+                    errdefer std.sys.Net.close_quiet(move b)
+                    assert tx.fd().raw_fd() >= 0 && tx.has_pending_write() == (kind != .Full)
+                    tx.queue_frame(one)?
+                    assert !tx.flush()? && tx.tx_off == 7
+                    tx.queue_frame(two)?
+                    while !tx.flush()? { assert tx.has_pending_write() }
+                    assert !tx.has_pending_write()
+                }
+                let rx = if kind == .Full { Connection.from_nonblocking(move b, kind)? }
+                    else { Connection.accept_obfuscated(move b)? }
+                defer Connection.close(move rx)
+                std.sys.Net.set_nonblocking(rx.fd, true)?
+                rx.read_size = 3
+                for expected in [one, two] {
+                    loop {
+                        if rx.next_frame()? is .Some(body) {
+                            assert body == expected
+                            break
+                        }
+                        assert rx.feed()?
+                    }
+                }
+                assert rx.feed()? && rx.next_frame()?.is_none()
+                std.sys.Net.shutdown_write(tx.fd)?
+                while rx.feed()? { assert rx.next_frame()?.is_none() }
+            }
+        }
+    }
+}
+
+test "RPC deadlines release queued and sent callers even when writes are blocked" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 42))?, 0)?
+        defer EncryptedMtp.close(move m)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(2)
+        defer std.sync.Channel.release(move replies)
+        let s = Sender.new(2, RetryPolicy { rpc_timeout_ns: 10 }, [])
+        defer Sender.close(move s)
+        let out: Vec<Vec<u8>> = []
+        let init: Option<u64> = .None
+        s.reset_timers(5)
+        s.enqueue_at(test_job(replies, .Once, 1), 5)
+        s.on_timer(mut m, .Open, mut init, 6, mut out)?
+        assert m.state.flights.len() == 1
+        s.enqueue_at(test_job(replies, .Safe, 2), 7)
+        assert s.next_deadline_ns(.Blocked, init) == .Some(15)
+        s.on_timer(mut m, .Blocked, mut init, 14, mut out)?
+        assert replies.try_recv() is .Err(.Empty)
+        s.on_timer(mut m, .Blocked, mut init, 15, mut out)?
+        assert replies.try_recv() == .Ok(.Err(.Timeout))
+        assert m.state.flights.is_empty() && s.jobs.len() == 1
+        s.on_timer(mut m, .Open, mut init, 17, mut out)?
+        assert replies.try_recv() == .Ok(.Err(.Timeout))
+        assert s.jobs.is_empty() && out.len() == 1
+    }
+}
+
+test "sender delays short floods and surfaces long floods immediately" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x42; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0)?
+        defer EncryptedMtp.close(move m)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move replies)
+        let s = Sender.new(2, RetryPolicy { flood_sleep_threshold_s: 2 }, [])
+        defer Sender.close(move s)
+        s.enqueue(test_job(replies, .Once, 1))
+        let out: Vec<Vec<u8>> = []
+        let acked = true
+        let init: Option<u64> = .None
+        s.reset_timers(1)
+        s.on_timer(mut m, .Open, mut init, 1, mut out)?
+        let first = s.jobs[0].wire ?? 0
+        s.on_event(mut m, mut acked, mut init, .Error { request_id: first,
+            error: .FloodWait { seconds: 2 } }, 5, mut out)?
+        assert s.next_deadline_ns(.Open, init) == .Some(2_000_000_005)
+        s.on_timer(mut m, .Open, mut init, 2_000_000_004, mut out)?
+        assert out.len() == 1 && replies.try_recv() is .Err(.Empty)
+        s.on_timer(mut m, .Open, mut init, 2_000_000_005, mut out)?
+        let second = s.jobs[0].wire ?? 0
+        assert out.len() == 2 && second > first
+        s.on_event(mut m, mut acked, mut init, .Error { request_id: second,
+            error: .FloodWait { seconds: 3 } }, 2_000_000_006, mut out)?
+        assert replies.try_recv() == .Ok(.Err(.Rpc { error: .FloodWait { seconds: 3 } }))
+    }
+}
+
+test "session loss replays only safe requests and 32 or 33 renews the session" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        for code in [32i32, 33i32, 0i32] {
+            let raw: [u8; 256] = [0x44; 256]
+            let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0)?
+            defer EncryptedMtp.close(move m)
+            let original = m.session_id
+            let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(3)
+            defer std.sync.Channel.release(move replies)
+            let s = Sender.new(2, RetryPolicy {}, init_query(pool_cfg())?)
+            defer Sender.close(move s)
+            s.enqueue(test_job(replies, .Once, 1))
+            s.enqueue(test_job(replies, .Safe, 2))
+            s.enqueue(test_job(replies, .Once, 3))
+            let out: Vec<Vec<u8>> = []
+            let acked = true
+            let init: Option<u64> = .None
+            s.reset_timers(0)
+            s.on_timer(mut m, .Open, mut init, 1, mut out)?
+            let last = s.jobs[2].wire ?? 0
+            let event: SessionEvent = if code == 0 { .NewSession { first_id: last, unique_id: 5, salt: 1 } }
+                else { .BadMessage { request_id: last, code: code } }
+            out.clear()
+            s.on_event(mut m, mut acked, mut init, move event, 2, mut out)?
+            assert replies.try_recv() == .Ok(.Err(.Dropped { sent: true }))
+            assert s.jobs[0].wire.is_none() && s.jobs[0].job.replay == .Safe
+            s.on_timer(mut m, if acked { .Open } else { .Initializing }, mut init, 2, mut out)?
+            if code == 0 {
+                assert acked && s.jobs.len() == 2 && s.jobs[1].wire == .Some(last)
+                assert (s.jobs[0].wire ?? 0) > last && s.notices[0] == .NewSession { dc_id: 2 }
+            } else {
+                assert replies.try_recv() == .Ok(.Err(.Dropped { sent: true }))
+                assert !acked && s.jobs.len() == 1 && s.jobs[0].wire.is_none()
+                assert m.session_id != original && init.is_some() && out.len() == 1
+            }
+        }
+    }
+}
+
+test "exhausted home retries fail queued jobs and keep scheduling update-only redials" {
+    provide { std.sys.Host, LibCrypto } {
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move replies)
+        let policy = RetryPolicy { max_reconnect_attempts: 1, max_backoff_ns: 100 }
+        let d = DcSlot { sender: Sender.new(2, policy, []), endpoints: [], active: true, attempt: 1,
+            phase: .Down { mtp: .None, retry_at_ns: 0, attempt: 1 } }
+        defer close_slot(move d)
+        d.sender.enqueue(test_job(replies, .Safe, 1))
+        disconnect_slot(mut d, 7, true, false)
+        assert replies.try_recv() == .Ok(.Err(.Transport))
+        assert d.active && d.phase is .Down { retry_at_ns: 107, .. }
+        disconnect_slot(mut d, 107, true, false)
+        assert d.active && d.phase is .Down { retry_at_ns: 207, .. }
+    }
+}
+
+test "home 404 retains key and foreign 404 retries with no key" {
+    provide { std.sys.Host, LibCrypto } {
+        for home in [true, false] {
+            let raw: [u8; 256] = [0x45; 256]
+            let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0)?
+            let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+            defer std.sync.Channel.release(move replies)
+            let d = DcSlot { sender: Sender.new(1, RetryPolicy {}, []), endpoints: [], active: true,
+                phase: .Down { mtp: .Some(move m), retry_at_ns: 0, attempt: 0 } }
+            defer close_slot(move d)
+            d.sender.enqueue(test_job(replies, .Safe, 7))
+            disconnect_slot(mut d, 3, home, true)
+            if home {
+                assert d.phase is .Down { mtp: .Some(_), .. } && !d.active
+                assert replies.try_recv() == .Ok(.Err(.AuthRequired))
+            } else {
+                assert d.phase is .Down { mtp: .None, retry_at_ns: 250000003, .. } && d.active
+                assert d.sender.jobs.len() == 1
+            }
+        }
+    }
+}
+
+test "sender flushes idle acks and sends ping and pong on time" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x46; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0)?
+        defer EncryptedMtp.close(move m)
+        let k = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move k)
+        let s = Sender.new(2, RetryPolicy { ping_interval_ns: 100, ack_flush_delay_ns: 10 }, [])
+        defer Sender.close(move s)
+        let out: Vec<Vec<u8>> = []
+        let acked = true
+        let init: Option<u64> = .None
+        s.reset_timers(0)
+        let data: [u8; 4] = [1, 2, 3, 4]
+        let id = next_client_msg_id(0) + 1
+        let packet = server_message(mut k, m.session_id, 0, id, 1, data)?
+        for event in move m.receive(mut packet)? {
+            s.on_event(mut m, mut acked, mut init, move event, 5, mut out)?
+        }
+        assert s.notices[0] is .Message { .. }
+        s.on_timer(mut m, .Open, mut init, 5, mut out)?
+        assert s.next_deadline_ns(.Open, init) == .Some(15) && out.is_empty()
+        s.on_timer(mut m, .Open, mut init, 15, mut out)?
+        assert m.pending_acks() == 0 && out.len() == 1
+        s.on_event(mut m, mut acked, mut init, .Ping { id: id, ping_id: 9, disconnect_delay: .None }, 16, mut out)?
+        assert out.len() == 2
+        s.on_timer(mut m, .Open, mut init, 100, mut out)?
+        assert out.len() == 3 && s.ping.is_some()
+        for b in mut out { k.open_packet(.ClientToServer, mut b)? }
+        assert read_u32_le(out[0], 56) == CID_MSGS_ACK
+        assert read_u32_le(out[1], 56) == CID_PONG
+        assert read_u32_le(out[2], 56) == CID_PING_DELAY_DISCONNECT
+    }
+}
+
+priv struct MockRequest {
+    sid: i64
+    id: u64
+    body: Vec<u8>
+}
+
+// The worker uses the independent reference codec. LibCrypto is owner-only.
+priv linear struct MockPeer {
+    fd: std.os.Fd
+    full: FullTransport
+    rx: std.bytes.Bytes
+    key: blueblood.unaudited.PureKey
+}
+
+priv fn mock_accept(listener: std.os.Fd, dc: u8) -> MockPeer needs { std.sys.Net } fails { TransportError } {
+    let fd = std.sys.Net.accept(listener) catch { _ => fail .BadHeader }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let key = blueblood.unaudited.PureKey.from_bytes(Vec.filled<u8>(256, dc)) catch { _ => fail .BadHeader }
+    MockPeer { fd: move fd, key: move key, full: FullTransport.new(), rx: std.bytes.Bytes.new() }
+}
+
+priv fn close_mock(move peer: MockPeer) needs { std.sys.Net } {
+    let MockPeer { fd, key, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+    blueblood.unaudited.PureKey.close(move key)
+}
+
+priv fn mock_request(mut c: MockPeer) -> MockRequest
+    needs { std.sys.Net } fails { TransportError } {
+    loop {
+        while c.full.decode(c.rx.view_of(), DEFAULT_MAX_PAYLOAD)? is .NeedMore { minimum } {
+            recv_at_least(c.fd, mut c.rx, minimum, 4096) catch { _ => fail .BadHeader }
+        }
+        let len = read_u32_le(c.rx.view_of(), 0).to_u64()
+        let b = c.rx.view_of()[8..len - 4].to_vec()
+        c.rx.consume(len)
+        c.key.open_packet(.ClientToServer, mut b) catch { _ => fail .BadHeader }
+        let start: u64 = if read_u32_le(b, 56) == CID_MSG_CONTAINER { 64 } else { 40 }
+        if read_u32_le(b, start + 16) == CID_MSGS_ACK { continue }
+        let size = read_u32_le(b, start + 12).to_u64()
+        return MockRequest { sid: read_i64_le(b, 32), id: read_u64_le(b, start),
+            body: b.slice(start + 16, start + 16 + size) }
+    }
+}
+
+priv fn mock_reply(mut c: MockPeer, req: MockRequest, data: [u8])
+    needs { std.sys.Net } fails { TransportError } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(CID_RPC_RESULT)
+    body.push_u64_le(req.id)
+    body.push_bytes(data)
+    let plain = std.bytes.Bytes.new()
+    plain.push_u64_le(42)
+    plain.push_u64_le(req.sid.to_u64())
+    push_message(mut plain, req.id + 1, 1, body.view_of())
+    let frame = std.bytes.Bytes.new()
+    c.full.pack_into(build_server_packet_pure(c.key, plain.view_of()), mut frame)
+    send_all(c.fd, frame.view_of()) catch { _ => fail .BadHeader }
+}
+
+priv fn mock_init(mut c: MockPeer, dc: i32, other_port: u16)
+    needs { std.sys.Net } fails { TransportError } {
+    let req = mock_request(mut c)?
+    assert req.body == (init_query(pool_cfg()) catch { _ => fail .BadHeader })
+    let result = std.bytes.Bytes.new()
+    // Minimal layer 233 config. All fields after dc_options are zero or empty.
+    result.push_u32_le(blueblood.tl.CID_Config)
+    result.resize(16, 0)
+    write_tl_bool(mut result, false)
+    result.push_u32_le(dc.to_u32())
+    result.push_u32_le(CID_VECTOR)
+    result.push_u32_le(if other_port == 0 { 0 } else { 1 })
+    let start = result.len()
+    if other_port != 0 {
+        result.push_u32_le(blueblood.tl.CID_DcOption)
+        result.push_u32_le(0)
+        result.push_u32_le(4)
+        write_tl_str(mut result, "127.0.0.1") catch { _ => fail .BadHeader }
+        result.push_u32_le(other_port.to_u32())
+    }
+    let extra = result.len() - start
+    result.resize(blueblood.tl.Config.MIN_WIRE_BYTES + extra, 0)
+    mock_reply(mut c, req, result.view_of())?
+}
+
+priv fn submit(q: std.sync.Sink<Command>, move cmd: Command) {
+    match move q.try_send(move cmd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            Command.cancel_with(move item, .Closed)
+            assert false
+        }
+    }
+}
+
+priv fn mock_dcs(a: std.os.Fd, b: std.os.Fd, commands: std.sync.Sink<Command>,
+    pending: std.sync.Channel<Result<Vec<u8>, InvokeError>>) needs { std.sys.Net } fails { TransportError } {
+    let home = mock_accept(a, 2)?
+    defer close_mock(move home)
+    let first = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    defer std.sync.Channel.release(move first)
+    let second = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    defer std.sync.Channel.release(move second)
+    let done = std.sync.Channel.new<Result<(), InvokeError>>(2)
+    defer std.sync.Channel.release(move done)
+    // DC 4 has no address until the home init reply arrives.
+    let early = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    defer std.sync.Channel.release(move early)
+    let request = test_job(early, .Safe, 9)
+    request.target = .Media { id: 4 }
+    submit(commands, .Invoke { job: move request })
+    submit(commands, .Invoke { job: test_job(first, .Safe, 1) })
+    submit(commands, .Invoke { job: test_job(second, .Once, 2) })
+    for _ in 0..2 { submit(commands, .ExportAuth { dc_id: 4, reply: done.sink() }) }
+    mock_init(mut home, 2, std.sys.Net.local_port(b) catch { _ => fail .BadHeader })?
+    let one = mock_request(mut home)?
+    let two = mock_request(mut home)?
+    let export = mock_request(mut home)?
+    assert one.body[0] == 1 && two.body[0] == 2
+    assert read_u32_le(export.body, 0) == blueblood.tl.CID_AuthExportAuthorization
+    assert read_i32_le(export.body, 4) == 4
+    mock_reply(mut home, two, two.body)?
+    mock_reply(mut home, one, one.body)?
+    assert second.recv_timeout(3_000_000_000) == .Ok(.Ok(two.body.clone()))
+    assert first.recv_timeout(3_000_000_000) == .Ok(.Ok(one.body.clone()))
+    let token = std.bytes.Bytes.new()
+    token.push_u32_le(blueblood.tl.CID_AuthExportedAuthorization)
+    token.push_u64_le(123)
+    write_tl_bytes(mut token, [4, 3, 2, 1]) catch { _ => fail .BadHeader }
+    mock_reply(mut home, export, token.view_of())?
+    let foreign = mock_accept(b, 4)?
+    defer close_mock(move foreign)
+    mock_init(mut foreign, 4, 0)?
+    let queued = mock_request(mut foreign)?
+    assert queued.body[0] == 9
+    mock_reply(mut foreign, queued, queued.body)?
+    assert early.recv_timeout(3_000_000_000) == .Ok(.Ok(queued.body.clone()))
+    let request = mock_request(mut foreign)?
+    assert read_u32_le(request.body, 0) == blueblood.tl.CID_AuthImportAuthorization
+    assert request.body.slice(4, request.body.len()) == token.view_of()[4..token.len()].to_vec()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(blueblood.tl.CID_AuthAuthorizationData)
+    out.push_u32_le(0)
+    out.push_u32_le(blueblood.tl.CID_UserEmpty)
+    out.push_u64_le(123)
+    mock_reply(mut foreign, request, out.view_of())?
+    for _ in 0..2 { assert done.recv_timeout(3_000_000_000) == .Ok(.Ok(())) }
+    submit(commands, .Invoke { job: test_job(pending, .Once, 7) })
+    let media = test_job(pending, .Safe, 8)
+    media.target = .Media { id: 4 }
+    submit(commands, .Invoke { job: move media })
+    assert mock_request(mut home)?.body[0] == 7
+    assert mock_request(mut foreign)?.body[0] == 8
+    submit(commands, .Shutdown)
+    for _ in 0..2 { assert pending.recv_timeout(3_000_000_000) == .Ok(.Err(.Closed)) }
+}
+
+priv fn mock_record(id: i32, port: u16) -> StoredDc {
+    StoredDc { dc_id: id, auth_key: std.crypto.Secret.new(Vec.filled<u8>(256, id.to_u8())),
+        endpoints: [DcEndpoint { dc_id: id, ip: "127.0.0.1", port: port,
+            is_v6: false, media_only: false, tcpo_only: false }], salt: 42, clock_offset_ns: 0 }
+}
+
+test "pool routes out-of-order results, coalesces authorization and closes two live DCs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+        let a = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let pa = std.sys.Net.local_port(a)?
+        let pb = std.sys.Net.local_port(b)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let q = std.sync.Channel.new<Command>(16)
+        let commands = q.sink()
+        defer std.sync.Sink.release(move commands)
+        let pending = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(2)
+        defer std.sync.Channel.release(move pending)
+        let updates = std.sync.Channel.new<UpdateNotice>(1)
+        defer std.sync.Channel.release(move updates)
+        let sink = updates.sink()
+        defer std.sync.Sink.release(move sink)
+        let initial = empty_session()
+        initial.dcs.push_linear(mock_record(2, pa))
+        // DC 4 has a saved key, but only the home config knows its address.
+        let foreign = mock_record(4, pb)
+        foreign.endpoints.clear()
+        initial.dcs.push_linear(move foreign)
+        scope {
+            let server = fork {
+                errdefer stop.cancel()
+                mock_dcs(a, b, commands, pending)?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+            let snapshot = run_pool_owned(pool_cfg(), move initial, move q, sink, stop.token(), .None)?
+            defer SessionSnapshot.close(move snapshot)
+            assert snapshot.dcs.len() == 2
+            assert snapshot.dcs[1].endpoints[0].port == pb
+            assert std.tasks.Task.join(move server).is_ok()
+        }
+    }
+}
+
+test "lagged notices coalesce while a consumer is full" {
+    let notices = std.sync.Channel.new<UpdateNotice>(1)
+    defer std.sync.Channel.release(move notices)
+    let tx = notices.sink()
+    defer std.sync.Sink.release(move tx)
+    let s = Sender.new(4, RetryPolicy {}, [])
+    defer Sender.close(move s)
+    for _ in 0..3 {
+        s.notices.push(.NewSession { dc_id: 4 })
+        deliver(mut s, tx)
+    }
+    assert s.lagged && notices.try_recv() == .Ok(.NewSession { dc_id: 4 })
+    deliver(mut s, tx)
+    assert !s.lagged && notices.try_recv() == .Ok(.Lagged { dc_id: 4 })
+    deliver(mut s, tx)
+    assert notices.try_recv() == .Err(.Empty)
+}
+
+test "disconnect distinguishes queued from transmitted Once jobs and retains Safe" {
+    provide { std.sys.Host, LibCrypto } {
+        let (a, b) = local_pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = Connection.new(move a, .Full)
+        c.written = 12
+        let m = {
+            errdefer Connection.close(move c)
+            EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 1))?, 0)?
+        }
+        let d = DcSlot { sender: Sender.new(2, RetryPolicy {}, []), endpoints: [], active: true,
+            phase: .Ready { conn: move c, mtp: move m, init_acked: true, init_req_id: .None } }
+        defer close_slot(move d)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(3)
+        defer std.sync.Channel.release(move replies)
+        d.sender.enqueue(test_job(replies, .Once, 1))
+        d.sender.enqueue(test_job(replies, .Safe, 2))
+        d.sender.enqueue(test_job(replies, .Once, 3))
+        d.sender.jobs[0].wire = .Some(100)
+        d.sender.jobs[0].write_start = 0
+        d.sender.jobs[1].wire = .Some(104)
+        d.sender.jobs[1].write_start = 8
+        d.sender.jobs[2].wire = .Some(108)
+        d.sender.jobs[2].write_start = 16
+        disconnect_slot(mut d, 5, true, false)
+        assert replies.try_recv() == .Ok(.Err(.Dropped { sent: true }))
+        assert replies.try_recv() == .Ok(.Err(.Dropped { sent: false }))
+        assert d.sender.jobs.len() == 1 && d.sender.jobs[0].wire.is_none()
+        assert d.phase is .Down { retry_at_ns: 250000005, attempt: 1, .. }
+    }
+}
+
+priv fn logout_dc(listener: std.os.Fd, commands: std.sync.Sink<Command>,
+    dirty: std.sync.Channel<SessionSnapshot>) needs { std.sys.Net } fails { TransportError } {
+    let home = mock_accept(listener, 2)?
+    defer close_mock(move home)
+    mock_init(mut home, 2, 0)?
+    let done = std.sync.Channel.new<Result<(), InvokeError>>(2)
+    defer std.sync.Channel.release(move done)
+    let peer = PeerKey { kind: .User, id: 3 }
+    submit(commands, .SavePeers { items: [PeerHash { key: peer, min: false, access_hash: 42 },
+        PeerHash { key: peer, min: true, access_hash: 99 }] })
+    submit(commands, .SaveUpdateState { state: UpdateState { pts: 10, qts: 1, date: 2, seq: 3, channels: [] } })
+    submit(commands, .SetHome { dc_id: 2, user_id: 123, reply: done.sink() })
+    assert done.recv_timeout(3_000_000_000) == .Ok(.Ok(()))
+    loop {
+        let .Ok(snapshot) = dirty.recv_timeout(3_000_000_000) else { fail .BadHeader }
+        defer SessionSnapshot.close(move snapshot)
+        if snapshot.user_id != 123 { continue }
+        assert snapshot.dcs.len() == 1 && snapshot.dcs[0].salt == 42
+        assert snapshot.peers.len() == 1 && snapshot.peers[0].access_hash == 42
+        assert snapshot.updates is .Some(state) && state.pts == 10
+        break
+    }
+    let changed = std.sync.Channel.new<Result<(), InvokeError>>(1)
+    defer std.sync.Channel.release(move changed)
+    submit(commands, .SetHome { dc_id: 2, user_id: 124, reply: changed.sink() })
+    assert changed.recv_timeout(3_000_000_000) == .Ok(.Ok(()))
+    let .Ok(switched) = dirty.recv_timeout(3_000_000_000) else { fail .BadHeader }
+    defer SessionSnapshot.close(move switched)
+    assert switched.user_id == 124 && switched.peers.is_empty() && switched.updates.is_none()
+    let logged_out = std.sync.Channel.new<Result<(), InvokeError>>(1)
+    defer std.sync.Channel.release(move logged_out)
+    submit(commands, .LogOut { reply: logged_out.sink() })
+    let logout = mock_request(mut home)?
+    assert read_u32_le(logout.body, 0) == blueblood.tl.CID_AuthLogOut
+    let result = std.bytes.Bytes.new()
+    result.push_u32_le(blueblood.tl.CID_AuthLoggedOut)
+    result.push_u32_le(0)
+    mock_reply(mut home, logout, result.view_of())?
+    assert logged_out.recv_timeout(3_000_000_000) == .Ok(.Ok(()))
+    submit(commands, .Shutdown)
+}
+
+test "pool exports dirty state and clears keys, peers and updates after logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let q = std.sync.Channel.new<Command>(16)
+        let commands = q.sink()
+        defer std.sync.Sink.release(move commands)
+        let updates = std.sync.Channel.new<UpdateNotice>(1)
+        defer std.sync.Channel.release(move updates)
+        let sink = updates.sink()
+        defer std.sync.Sink.release(move sink)
+        let dirty = std.sync.Channel.new<SessionSnapshot>(1)
+        defer std.sync.Channel.close_drain(move dirty) { move s => SessionSnapshot.close(move s) }
+        let initial = empty_session()
+        initial.dcs.push_linear(mock_record(2, port))
+        scope {
+            let server = fork {
+                errdefer stop.cancel()
+                logout_dc(listener, commands, dirty)?
+            }
+            errdefer std.tasks.Task.cancel(move server)
+            let result = run_pool_owned(pool_cfg(), move initial, move q, sink, stop.token(), .Some(dirty.sink()))?
+            defer SessionSnapshot.close(move result)
+            assert result.user_id == 0 && result.dcs.is_empty() && result.peers.is_empty() && result.updates.is_none()
+            assert std.tasks.Task.join(move server).is_ok()
+        }
+    }
+}
+
+test "a cancelled pool answers commands it never took" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let q = std.sync.Channel.new<Command>(1)
+        let tx = q.sink()
+        defer std.sync.Sink.release(move tx)
+        let updates = std.sync.Channel.new<UpdateNotice>(1)
+        defer std.sync.Channel.release(move updates)
+        let sink = updates.sink()
+        defer std.sync.Sink.release(move sink)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move replies)
+        submit(tx, .Invoke { job: test_job(replies, .Safe, 1) })
+        stop.cancel()
+        let result = run_pool_owned(pool_cfg(), empty_session(), move q, sink, stop.token(), .None)?
+        SessionSnapshot.close(move result)
+        assert replies.try_recv() == .Ok(.Err(.Closed))
+    }
+}
+
+test "next_frame parses a split transport status without another read" {
+    provide { std.sys.Host, LibCrypto } {
+        let (a, b) = local_pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = Connection.from_nonblocking(move a, .Full)?
+        defer Connection.close(move c)
+        c.rx.push_u16_le(0xfe6c)
+        assert c.next_frame()?.is_none()
+        c.rx.push_u16_le(0xffff)
+        assert (try c.next_frame()) == .Err(.Status { code: -404 })
+    }
+}
+
+test "a request deferred by a 45 second flood outlives its 30 second deadline" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let second: u64 = 1_000_000_000
+        let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 0x43))?, 0)?
+        defer EncryptedMtp.close(move m)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move replies)
+        let s = Sender.new(2, RetryPolicy { ping_interval_ns: 1000 * second }, [])
+        defer Sender.close(move s)
+        let out: Vec<Vec<u8>> = []
+        let acked = true
+        let init: Option<u64> = .None
+        s.reset_timers(0)
+        s.enqueue_at(test_job(replies, .Once, 1), 0)
+        s.on_timer(mut m, .Open, mut init, 0, mut out)?
+        let first = s.jobs[0].wire ?? 0
+        s.on_event(mut m, mut acked, mut init, .Error { request_id: first, error: .FloodWait { seconds: 45 } }, second, mut out)?
+        s.on_timer(mut m, .Open, mut init, 31 * second, mut out)?
+        assert replies.try_recv() is .Err(.Empty) && s.jobs[0].wire.is_none()
+        s.on_timer(mut m, .Open, mut init, 46 * second, mut out)?
+        let retried = s.jobs[0].wire ?? 0
+        assert retried > first
+        s.on_event(mut m, mut acked, mut init, .Result { request_id: retried, body: [9, 9, 9, 9] }, 75 * second, mut out)?
+        assert replies.try_recv() == .Ok(.Ok([9, 9, 9, 9]))
+
+        // The wait is extra time, not an exemption: an unanswered retry still expires.
+        let late = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+        defer std.sync.Channel.release(move late)
+        s.enqueue_at(test_job(late, .Once, 2), 100 * second)
+        s.on_timer(mut m, .Open, mut init, 100 * second, mut out)?
+        s.on_event(mut m, mut acked, mut init, .Error { request_id: s.jobs[0].wire ?? 0,
+            error: .FloodWait { seconds: 45 } }, 100 * second, mut out)?
+        assert expire_jobs(mut s, 175 * second - 1).is_empty() && s.jobs.len() == 1
+        assert expire_jobs(mut s, 175 * second).is_empty() && late.try_recv() == .Ok(.Err(.Timeout))
+    }
+}
+
+test "requests queued behind a flooded initialization wait for it" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let second: u64 = 1_000_000_000
+        let m = EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 0x43))?, 0)?
+        defer EncryptedMtp.close(move m)
+        let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(2)
+        defer std.sync.Channel.release(move replies)
+        let s = Sender.new(2, RetryPolicy {}, init_query(pool_cfg())?)
+        defer Sender.close(move s)
+        let out: Vec<Vec<u8>> = []
+        let acked = false
+        let init: Option<u64> = .None
+        s.reset_timers(0)
+        s.enqueue_at(test_job(replies, .Safe, 1), 0)
+        s.on_timer(mut m, .Initializing, mut init, 0, mut out)?
+        s.on_event(mut m, mut acked, mut init, .Error { request_id: init ?? 0, error: .FloodWait { seconds: 45 } }, 0, mut out)?
+        // This one arrives during the wait.
+        s.enqueue_at(test_job(replies, .Safe, 2), 5 * second)
+        s.on_timer(mut m, .Initializing, mut init, 45 * second, mut out)?
+        assert init.is_some() && s.jobs.len() == 2
+        assert s.jobs[0].deadline_ns == 75 * second && s.jobs[1].deadline_ns == 75 * second
+    }
+}

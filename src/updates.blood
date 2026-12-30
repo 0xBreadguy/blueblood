@@ -1,0 +1,754 @@
+namespace blueblood
+
+// ============================================================================
+// Pure Consumer-Side Telegram Update State & Gap Recovery Engine
+// ============================================================================
+
+/// Outcome of applying an incoming `Updates` container or `UpdateNotice`.
+pub enum UpdateAction {
+    Deliver { updates: Vec<blueblood.tl.Update>, new_state: UpdateState },
+    NeedDifference { pts: i32, date: i32, qts: i32 },
+    NeedChannelDifference { channel_id: i64, pts: i32 },
+    Duplicate,
+}
+
+/// Outcome of applying `updates.getDifference`.
+pub enum DifferenceAction {
+    Done { updates: Vec<blueblood.tl.Update>, new_state: UpdateState },
+    More { updates: Vec<blueblood.tl.Update>, next_pts: i32, next_date: i32, next_qts: i32 },
+    TooLong { new_pts: i32 },
+}
+
+/// Outcome of applying `updates.getChannelDifference`.
+pub enum ChannelDifferenceAction {
+    Done { updates: Vec<blueblood.tl.Update>, new_pts: i32 },
+    More { updates: Vec<blueblood.tl.Update>, next_pts: i32 },
+    TooLong { updates: Vec<blueblood.tl.Update>, new_pts: Option<i32>, is_final: bool },
+}
+
+@derive(Copy, std.Eq)
+priv enum PtsCheck {
+    Apply,
+    Duplicate,
+    Gap,
+}
+
+priv fn check_pts(local_pts: i32, new_pts: i32, pts_count: i32) -> PtsCheck {
+    if pts_count < 0 { return .Gap }
+    let expected = local_pts.to_i64() + pts_count.to_i64()
+    let target = new_pts.to_i64()
+    if expected == target {
+        .Apply
+    } else if expected > target {
+        .Duplicate
+    } else {
+        .Gap
+    }
+}
+
+priv fn check_qts(local_qts: i32, new_qts: i32) -> PtsCheck {
+    check_pts(local_qts, new_qts, 1)
+}
+
+priv fn message_channel_id(msg: blueblood.tl.Message) -> Option<i64> {
+    match msg {
+        .MessageData(m) => match m.peer_id {
+            .PeerChannel(p) => .Some(p.channel_id)
+            _ => .None
+        }
+        .MessageService(m) => match m.peer_id {
+            .PeerChannel(p) => .Some(p.channel_id)
+            _ => .None
+        }
+        .MessageEmpty(m) => match m.peer_id {
+            .Some(.PeerChannel(p)) => .Some(p.channel_id)
+            _ => .None
+        }
+    }
+}
+
+@derive(Copy)
+priv enum UpdateKind {
+    CommonPts { pts: i32, pts_count: i32 },
+    CommonQts { qts: i32 },
+    ChannelPts { channel_id: i64, pts: i32, pts_count: i32 },
+    PtsChanged,
+    ChannelTooLong { channel_id: i64, pts: Option<i32> },
+    Stateless,
+}
+
+priv fn classify_update(u: blueblood.tl.Update) -> UpdateKind {
+    match u {
+        // Common pts + pts_count
+        .UpdateNewMessage(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateDeleteMessages(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateReadHistoryInbox(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateReadHistoryOutbox(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateWebPage(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateReadMessagesContents(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateEditMessage(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdatePinnedMessages(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateFolderPeers(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+        .UpdateMessageWidgetData(x) => .CommonPts { pts: x.pts, pts_count: x.pts_count }
+
+        // Common qts (always advances by 1)
+        .UpdateNewEncryptedMessage(x) => .CommonQts { qts: x.qts }
+        .UpdateMessagePollVote(x) => .CommonQts { qts: x.qts }
+        .UpdateChatParticipant(x) => .CommonQts { qts: x.qts }
+        .UpdateChannelParticipant(x) => .CommonQts { qts: x.qts }
+        .UpdateBotStopped(x) => .CommonQts { qts: x.qts }
+        .UpdateBotChatInviteRequester(x) => .CommonQts { qts: x.qts }
+        .UpdateBotChatBoost(x) => .CommonQts { qts: x.qts }
+        .UpdateBotMessageReaction(x) => .CommonQts { qts: x.qts }
+        .UpdateBotMessageReactions(x) => .CommonQts { qts: x.qts }
+        .UpdateBotBusinessConnect(x) => .CommonQts { qts: x.qts }
+        .UpdateBotNewBusinessMessage(x) => .CommonQts { qts: x.qts }
+        .UpdateBotEditBusinessMessage(x) => .CommonQts { qts: x.qts }
+        .UpdateBotDeleteBusinessMessage(x) => .CommonQts { qts: x.qts }
+        .UpdateBotPurchasedPaidMedia(x) => .CommonQts { qts: x.qts }
+        .UpdateManagedBot(x) => .CommonQts { qts: x.qts }
+        .UpdateBotGuestChatQuery(x) => .CommonQts { qts: x.qts }
+        .UpdateBotStarsSubscription(x) => .CommonQts { qts: x.qts }
+
+        // Channel-specific pts + pts_count
+        .UpdateNewChannelMessage(x) => {
+            if message_channel_id(x.message) is .Some(cid) {
+                .ChannelPts { channel_id: cid, pts: x.pts, pts_count: x.pts_count }
+            } else {
+                .Stateless
+            }
+        }
+        .UpdateEditChannelMessage(x) => {
+            if message_channel_id(x.message) is .Some(cid) {
+                .ChannelPts { channel_id: cid, pts: x.pts, pts_count: x.pts_count }
+            } else {
+                .Stateless
+            }
+        }
+        .UpdateDeleteChannelMessages(x) => .ChannelPts { channel_id: x.channel_id, pts: x.pts, pts_count: x.pts_count }
+        .UpdateChannelWebPage(x) => .ChannelPts { channel_id: x.channel_id, pts: x.pts, pts_count: x.pts_count }
+        .UpdatePinnedChannelMessages(x) => .ChannelPts { channel_id: x.channel_id, pts: x.pts, pts_count: x.pts_count }
+
+        // Explicit resync triggers
+        .UpdatePtsChanged(_) => .PtsChanged
+        .UpdateChannelTooLong(x) => .ChannelTooLong { channel_id: x.channel_id, pts: x.pts }
+
+        _ => .Stateless
+    }
+}
+
+priv fn make_short_message_data(
+    out: bool,
+    mentioned: bool,
+    media_unread: bool,
+    silent: bool,
+    id: i32,
+    from_id: Option<blueblood.tl.Peer>,
+    peer_id: blueblood.tl.Peer,
+    date: i32,
+    move message: str,
+    move fwd_from: Option<blueblood.tl.MessageFwdHeader>,
+    via_bot_id: Option<i64>,
+    move reply_to: Option<blueblood.tl.MessageReplyHeader>,
+    move media: Option<Box<blueblood.tl.MessageMedia>>,
+    move entities: Option<Vec<blueblood.tl.MessageEntity>>,
+    ttl_period: Option<i32>,
+) -> blueblood.tl.Message {
+    .MessageData(blueblood.tl.MessageData {
+        out: out,
+        mentioned: mentioned,
+        media_unread: media_unread,
+        silent: silent,
+        post: false,
+        from_scheduled: false,
+        legacy: false,
+        edit_hide: false,
+        pinned: false,
+        noforwards: false,
+        invert_media: false,
+        offline: false,
+        video_processing_pending: false,
+        paid_suggested_post_stars: false,
+        paid_suggested_post_ton: false,
+        id: id,
+        from_id: from_id,
+        from_boosts_applied: .None,
+        from_rank: .None,
+        peer_id: peer_id,
+        saved_peer_id: .None,
+        fwd_from: move fwd_from,
+        via_bot_id: via_bot_id,
+        via_business_bot_id: .None,
+        guestchat_via_from: .None,
+        reply_to: move reply_to,
+        date: date,
+        message: move message,
+        media: move media,
+        reply_markup: .None,
+        entities: move entities,
+        views: .None,
+        forwards: .None,
+        replies: .None,
+        edit_date: .None,
+        post_author: .None,
+        grouped_id: .None,
+        reactions: .None,
+        restriction_reason: .None,
+        ttl_period: ttl_period,
+        quick_reply_shortcut_id: .None,
+        effect: .None,
+        factcheck: .None,
+        report_delivery_until_date: .None,
+        paid_message_stars: .None,
+        suggested_post: .None,
+        schedule_repeat_period: .None,
+        summary_from_language: .None,
+        rich_message: .None,
+    })
+}
+
+priv fn channels_snapshot(m: std.SecureMap<i64, i32>) -> Vec<ChannelPts> {
+    let out: Vec<ChannelPts> = []
+    m.for_each { cid, pts =>
+        out.push(ChannelPts { channel_id: cid, pts: pts })
+    }
+    out
+}
+
+/// Pure Telegram update state tracker with strict pts/qts/seq/channel-pts ordering,
+/// independent channel recovery, and at-least-once checkpoint discipline.
+pub struct UpdateTracker {
+    priv initialized: bool
+    priv pts: i32
+    priv qts: i32
+    priv date: i32
+    priv seq: i32
+    priv channels: std.SecureMap<i64, i32>
+    priv committed_pts: i32
+    priv committed_qts: i32
+    priv committed_date: i32
+    priv committed_seq: i32
+    priv committed_channels: std.SecureMap<i64, i32>
+    priv common_gap: bool
+    priv channel_gaps: std.SecureMap<i64, i32>
+}
+
+pub fn UpdateTracker.new() -> UpdateTracker needs { std.sys.Random } fails { std.sys.IoError } {
+    UpdateTracker {
+        initialized: false,
+        pts: 0,
+        qts: 0,
+        date: 0,
+        seq: 0,
+        channels: std.SecureMap.new<i64, i32>()?,
+        committed_pts: 0,
+        committed_qts: 0,
+        committed_date: 0,
+        committed_seq: 0,
+        committed_channels: std.SecureMap.new<i64, i32>()?,
+        common_gap: false,
+        channel_gaps: std.SecureMap.new<i64, i32>()?,
+    }
+}
+
+pub fn UpdateTracker.from_state(state: UpdateState) -> UpdateTracker needs { std.sys.Random } fails { std.sys.IoError } {
+    let t = UpdateTracker.new()?
+    t.initialized = state.pts > 0
+    t.pts = state.pts
+    t.qts = state.qts
+    t.date = state.date
+    t.seq = state.seq
+    t.committed_pts = state.pts
+    t.committed_qts = state.qts
+    t.committed_date = state.date
+    t.committed_seq = state.seq
+    for ch in state.channels {
+        t.channels.insert(ch.channel_id, ch.pts)
+        t.committed_channels.insert(ch.channel_id, ch.pts)
+    }
+    t
+}
+
+pub fn UpdateTracker.is_initialized(t: UpdateTracker) -> bool {
+    t.initialized
+}
+
+pub fn UpdateTracker.channel_pts(t: UpdateTracker, channel_id: i64) -> Option<i32> {
+    t.channels.get_cloned(channel_id)
+}
+
+pub fn UpdateTracker.set_channel_pts(mut t: UpdateTracker, channel_id: i64, pts: i32) {
+    t.channels.insert(channel_id, pts)
+}
+
+/// Initializes or resets common update state from `updates.getState`.
+pub fn UpdateTracker.set_state(mut t: UpdateTracker, state: blueblood.tl.UpdatesState) {
+    t.initialized = state.pts > 0
+    t.pts = state.pts
+    t.qts = state.qts
+    t.date = state.date
+    t.seq = state.seq
+    t.common_gap = false
+}
+
+/// Returns to the state before the first `updates.getState`, for a logout.
+pub fn UpdateTracker.reset(mut t: UpdateTracker) {
+    t.set_state(blueblood.tl.UpdatesState { pts: 0, qts: 0, date: 0, seq: 0, unread_count: 0 })
+    t.initialized = false
+    t.channels.clear()
+    t.channel_gaps.clear()
+    let _ = t.commit_checkpoint()
+    t.committed_channels.clear()
+}
+
+/// Marks a common gap without advancing any checkpoint.
+pub fn UpdateTracker.mark_common_gap(mut t: UpdateTracker) -> UpdateAction {
+    t.common_gap = true
+    .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+}
+
+/// Reports an undecodable raw update payload as a common gap (never a fatal error).
+pub fn UpdateTracker.on_decode_error(mut t: UpdateTracker) -> UpdateAction {
+    t.mark_common_gap()
+}
+
+/// Current live (in-memory) state snapshot.
+pub fn UpdateTracker.state(t: UpdateTracker) -> UpdateState {
+    UpdateState {
+        pts: t.pts,
+        qts: t.qts,
+        date: t.date,
+        seq: t.seq,
+        channels: channels_snapshot(t.channels),
+    }
+}
+
+/// Last consumer-acknowledged checkpoint state (at-least-once).
+pub fn UpdateTracker.committed_state(t: UpdateTracker) -> UpdateState {
+    UpdateState {
+        pts: t.committed_pts,
+        qts: t.committed_qts,
+        date: t.committed_date,
+        seq: t.committed_seq,
+        channels: channels_snapshot(t.committed_channels),
+    }
+}
+
+/// Commits the common cursors alone, leaving channel cursors unacknowledged.
+pub fn UpdateTracker.commit_common(mut t: UpdateTracker) -> UpdateState {
+    if !t.common_gap {
+        t.committed_pts = t.pts
+        t.committed_qts = t.qts
+        t.committed_date = t.date
+        t.committed_seq = t.seq
+    }
+    t.committed_state()
+}
+
+/// Forgets a channel the account can no longer read, along with its cursor.
+pub fn UpdateTracker.drop_channel(mut t: UpdateTracker, channel_id: i64) {
+    let _ = t.channel_gaps.remove(channel_id)
+    let _ = t.channels.remove(channel_id)
+    let _ = t.committed_channels.remove(channel_id)
+}
+
+/// Commits the checkpoint after consumer acknowledgement and returns the `UpdateState`
+/// to persist via `Command.SaveUpdateState`. Never advances past an unresolved gap.
+pub fn UpdateTracker.commit_checkpoint(mut t: UpdateTracker) -> UpdateState {
+    t.channels.for_each { cid, pts =>
+        if !t.channel_gaps.contains(cid) {
+            t.committed_channels.insert(cid, pts)
+        }
+    }
+    t.commit_common()
+}
+
+// Live containers and difference pages must agree on channel ordering. Stage
+// accepted cursors until the entire container passes its common sequence checks.
+priv fn UpdateTracker.check_channel(mut t: UpdateTracker, mut staged: Map<i64, i32>, kind: UpdateKind) -> PtsCheck {
+    match kind {
+        .ChannelPts { channel_id, pts, pts_count } => {
+            if t.channel_gaps.contains(channel_id) { return .Gap }
+            let local: Option<i32> = if staged.lookup(channel_id) is .Some(p) { .Some(p) } else { t.channel_pts(channel_id) }
+            if local is .Some(known) {
+                let check = check_pts(known, pts, pts_count)
+                if check == .Gap { t.channel_gaps.insert(channel_id, known) }
+                if check != .Apply { return check }
+            }
+            staged.insert(channel_id, pts)
+            .Apply
+        }
+        .ChannelTooLong { channel_id, pts } => {
+            // An unresolved gap keeps its first hint, or a retry would skip what came between.
+            let hint = t.channel_gaps.get_cloned(channel_id) ?? (pts ?? 1)
+            let known = staged.lookup(channel_id) ?? (t.channel_pts(channel_id) ?? hint)
+            t.channel_gaps.insert(channel_id, known)
+            .Gap
+        }
+        _ => .Apply
+    }
+}
+
+/// Gives up on a container at a common gap. Its channel cursors were never committed, so a gap may
+/// keep only the cursor from before the container or the hint the server sent.
+priv fn UpdateTracker.abort_batch(mut t: UpdateTracker, staged: Map<i64, i32>, hints: Map<i64, i32>) -> UpdateAction {
+    staged.for_each { cid, _ =>
+        if t.channel_gaps.remove(cid).is_some() {
+            let known: Option<i32> = if t.channel_pts(cid) is .Some(pts) { .Some(pts) } else { hints.lookup(cid) }
+            if known is .Some(pts) { t.channel_gaps.insert(cid, pts) }
+        }
+    }
+    t.mark_common_gap()
+}
+
+priv fn UpdateTracker.apply_batch(
+    mut t: UpdateTracker,
+    move updates: Vec<blueblood.tl.Update>,
+    date: i32,
+    next_seq: Option<i32>,
+) -> UpdateAction {
+    if t.common_gap {
+        return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+    }
+
+    let cur_pts = t.pts
+    let cur_qts = t.qts
+    let staged_channels: Map<i64, i32> = Map.new()
+    let hints: Map<i64, i32> = Map.new()
+    let deliverable: Vec<blueblood.tl.Update> = []
+    let saw_duplicate = false
+    let gap: Option<i64> = .None
+
+    for u in move updates {
+        let kind = classify_update(u)
+        match kind {
+            .CommonPts { pts, pts_count } => {
+                match check_pts(cur_pts, pts, pts_count) {
+                    .Apply => {
+                        cur_pts = pts
+                        deliverable.push(move u)
+                    }
+                    .Duplicate => {
+                        saw_duplicate = true
+                    }
+                    .Gap => return t.abort_batch(staged_channels, hints)
+                }
+            }
+            .CommonQts { qts } => {
+                match check_qts(cur_qts, qts) {
+                    .Apply => {
+                        cur_qts = qts
+                        deliverable.push(move u)
+                    }
+                    .Duplicate => {
+                        saw_duplicate = true
+                    }
+                    .Gap => return t.abort_batch(staged_channels, hints)
+                }
+            }
+            .ChannelPts { channel_id, .. } | .ChannelTooLong { channel_id, .. } => {
+                if kind is .ChannelTooLong { pts, .. } && !hints.contains(channel_id) { hints.insert(channel_id, pts ?? 1) }
+                match t.check_channel(mut staged_channels, kind) {
+                    .Apply => deliverable.push(move u)
+                    .Duplicate => saw_duplicate = true
+                    .Gap => gap = .Some(channel_id)
+                }
+            }
+            .PtsChanged => return t.abort_batch(staged_channels, hints)
+            .Stateless => {
+                deliverable.push(move u)
+            }
+        }
+    }
+
+    if deliverable.is_empty() && next_seq.is_none() && gap is .Some(id) {
+        return .NeedChannelDifference { channel_id: id, pts: t.channel_gaps.get_cloned(id) ?? 1 }
+    }
+    if deliverable.is_empty() && saw_duplicate && next_seq.is_none() {
+        return .Duplicate
+    }
+
+    // All checks succeeded: advance working state (committed state stays until commit_checkpoint).
+    t.pts = cur_pts
+    t.qts = cur_qts
+    if date > t.date {
+        t.date = date
+    }
+    if next_seq is .Some(s) {
+        t.seq = s
+    }
+    staged_channels.for_each { cid, pts =>
+        t.channels.insert(cid, pts)
+    }
+
+    .Deliver { updates: move deliverable, new_state: t.state() }
+}
+
+/// Applies an incoming decoded TL `Updates` container.
+pub fn UpdateTracker.apply_updates(mut t: UpdateTracker, move incoming: blueblood.tl.Updates) -> UpdateAction {
+    if !t.initialized { return .NeedDifference { pts: 0, date: 0, qts: 0 } }
+    match move incoming {
+        .UpdatesTooLong(_) => t.mark_common_gap()
+        .UpdateShortMessage(m) => {
+            let msg = make_short_message_data(
+                m.out, m.mentioned, m.media_unread, m.silent,
+                m.id,
+                if m.out { .None } else { .Some(.PeerUser(blueblood.tl.PeerUser { user_id: m.user_id })) },
+                .PeerUser(blueblood.tl.PeerUser { user_id: m.user_id }),
+                m.date, move m.message, move m.fwd_from, m.via_bot_id, move m.reply_to,
+                .None, move m.entities, m.ttl_period,
+            )
+            let upd = blueblood.tl.Update.UpdateNewMessage(blueblood.tl.UpdateNewMessage {
+                message: move msg,
+                pts: m.pts,
+                pts_count: m.pts_count,
+            })
+            t.apply_batch([move upd], m.date, .None)
+        }
+        .UpdateShortChatMessage(m) => {
+            let msg = make_short_message_data(
+                m.out, m.mentioned, m.media_unread, m.silent,
+                m.id,
+                .Some(.PeerUser(blueblood.tl.PeerUser { user_id: m.from_id })),
+                .PeerChat(blueblood.tl.PeerChat { chat_id: m.chat_id }),
+                m.date, move m.message, move m.fwd_from, m.via_bot_id, move m.reply_to,
+                .None, move m.entities, m.ttl_period,
+            )
+            let upd = blueblood.tl.Update.UpdateNewMessage(blueblood.tl.UpdateNewMessage {
+                message: move msg,
+                pts: m.pts,
+                pts_count: m.pts_count,
+            })
+            t.apply_batch([move upd], m.date, .None)
+        }
+        .UpdateShortSentMessage(m) => {
+            let msg = make_short_message_data(
+                m.out, false, false, false,
+                m.id,
+                .None,
+                .PeerUser(blueblood.tl.PeerUser { user_id: 0 }),
+                m.date, "", .None, .None, .None,
+                move m.media, move m.entities, m.ttl_period,
+            )
+            let upd = blueblood.tl.Update.UpdateNewMessage(blueblood.tl.UpdateNewMessage {
+                message: move msg,
+                pts: m.pts,
+                pts_count: m.pts_count,
+            })
+            t.apply_batch([move upd], m.date, .None)
+        }
+        .UpdateShort(s) => {
+            t.apply_batch([move s.update], s.date, .None)
+        }
+        .UpdatesCombined(c) => {
+            if t.common_gap {
+                return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+            }
+            let next_seq: Option<i32> = if c.seq_start == 0 && c.seq == 0 {
+                .None
+            } else {
+                let expected = t.seq.to_i64() + 1
+                let start = c.seq_start.to_i64()
+                if expected == start {
+                    .Some(c.seq)
+                } else if expected > start {
+                    if c.seq <= t.seq {
+                        return .Duplicate
+                    }
+                    // Overlapping seq range: resync via getDifference.
+                    t.common_gap = true
+                    return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+                } else {
+                    t.common_gap = true
+                    return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+                }
+            }
+            t.apply_batch(move c.updates, c.date, next_seq)
+        }
+        .UpdatesData(d) => {
+            if t.common_gap {
+                return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+            }
+            let next_seq: Option<i32> = if d.seq == 0 {
+                .None
+            } else {
+                let expected = t.seq.to_i64() + 1
+                let target = d.seq.to_i64()
+                if expected == target {
+                    .Some(d.seq)
+                } else if target < expected {
+                    return .Duplicate
+                } else {
+                    t.common_gap = true
+                    return .NeedDifference { pts: t.pts, date: t.date, qts: t.qts }
+                }
+            }
+            t.apply_batch(move d.updates, d.date, next_seq)
+        }
+    }
+}
+
+priv fn collect_difference_updates(
+    move new_messages: Vec<blueblood.tl.Message>,
+    move new_encrypted_messages: Vec<blueblood.tl.EncryptedMessage>,
+    move other_updates: Vec<blueblood.tl.Update>,
+    pts: i32,
+    qts: i32,
+    mut tracker: UpdateTracker,
+) -> Vec<blueblood.tl.Update> {
+    let out: Vec<blueblood.tl.Update> = []
+    for m in move new_messages {
+        out.push(.UpdateNewMessage(blueblood.tl.UpdateNewMessage {
+            message: move m,
+            pts: pts,
+            pts_count: 0,
+        }))
+    }
+    for em in move new_encrypted_messages {
+        out.push(.UpdateNewEncryptedMessage(blueblood.tl.UpdateNewEncryptedMessage {
+            message: move em,
+            qts: qts,
+        }))
+    }
+    let staged: Map<i64, i32> = Map.new()
+    for u in move other_updates {
+        if tracker.check_channel(mut staged, classify_update(u)) == .Apply {
+            out.push(move u)
+        }
+    }
+    staged.for_each { cid, pts => tracker.channels.insert(cid, pts) }
+    out
+}
+
+/// Applies a `updates.getDifference` response.
+pub fn UpdateTracker.apply_difference(mut t: UpdateTracker, move diff: blueblood.tl.UpdatesDifference) -> DifferenceAction {
+    match move diff {
+        .UpdatesDifferenceEmpty(e) => {
+            t.initialized = true
+            t.date = e.date
+            t.seq = e.seq
+            t.common_gap = false
+            .Done { updates: [], new_state: t.state() }
+        }
+        .UpdatesDifferenceData(d) => {
+            let st = d.state
+            let updates = collect_difference_updates(
+                move d.new_messages,
+                move d.new_encrypted_messages,
+                move d.other_updates,
+                st.pts,
+                st.qts,
+                mut t,
+            )
+            t.initialized = true
+            t.pts = st.pts
+            t.qts = st.qts
+            t.date = st.date
+            t.seq = st.seq
+            t.common_gap = false
+            .Done { updates: move updates, new_state: t.state() }
+        }
+        .UpdatesDifferenceSlice(s) => {
+            let st = s.intermediate_state
+            let updates = collect_difference_updates(
+                move s.new_messages,
+                move s.new_encrypted_messages,
+                move s.other_updates,
+                st.pts,
+                st.qts,
+                mut t,
+            )
+            t.initialized = true
+            t.pts = st.pts
+            t.qts = st.qts
+            t.date = st.date
+            t.seq = st.seq
+            // Stay in gap-recovery mode until a final Difference / DifferenceEmpty arrives.
+            .More { updates: move updates, next_pts: st.pts, next_date: st.date, next_qts: st.qts }
+        }
+        .UpdatesDifferenceTooLong(tl) => {
+            t.initialized = true
+            t.pts = tl.pts
+            t.common_gap = false
+            .TooLong { new_pts: tl.pts }
+        }
+    }
+}
+
+/// Applies an `updates.getChannelDifference` response, honoring the `final` flag.
+pub fn UpdateTracker.apply_channel_difference(
+    mut t: UpdateTracker,
+    channel_id: i64,
+    move diff: blueblood.tl.UpdatesChannelDifference,
+) -> ChannelDifferenceAction {
+    match move diff {
+        .UpdatesChannelDifferenceEmpty(e) => {
+            t.channels.insert(channel_id, e.pts)
+            if e.final {
+                let _ = t.channel_gaps.remove(channel_id)
+                .Done { updates: [], new_pts: e.pts }
+            } else {
+                .More { updates: [], next_pts: e.pts }
+            }
+        }
+        .UpdatesChannelDifferenceData(d) => {
+            let out: Vec<blueblood.tl.Update> = []
+            for m in move d.new_messages {
+                out.push(.UpdateNewChannelMessage(blueblood.tl.UpdateNewChannelMessage {
+                    message: move m,
+                    pts: d.pts,
+                    pts_count: 0,
+                }))
+            }
+            for u in move d.other_updates {
+                out.push(move u)
+            }
+            t.channels.insert(channel_id, d.pts)
+            if d.final {
+                let _ = t.channel_gaps.remove(channel_id)
+                .Done { updates: move out, new_pts: d.pts }
+            } else {
+                .More { updates: move out, next_pts: d.pts }
+            }
+        }
+        .UpdatesChannelDifferenceTooLong(tl) => {
+            let new_pts: Option<i32> = match tl.dialog {
+                .DialogData(dd) => dd.pts
+                _ => .None
+            }
+            if new_pts is .Some(p) {
+                t.channels.insert(channel_id, p)
+            }
+            let out: Vec<blueblood.tl.Update> = []
+            let msg_pts = new_pts ?? 0
+            for m in move tl.messages {
+                out.push(.UpdateNewChannelMessage(blueblood.tl.UpdateNewChannelMessage {
+                    message: move m,
+                    pts: msg_pts,
+                    pts_count: 0,
+                }))
+            }
+            if tl.final {
+                let _ = t.channel_gaps.remove(channel_id)
+            }
+            .TooLong { updates: move out, new_pts: new_pts, is_final: tl.final }
+        }
+    }
+}
+
+/// Decodes a TL `Updates` object, transparently unpacking `gzip_packed` and enforcing EOF.
+pub fn decode_tl_updates(raw: [u8]) -> blueblood.tl.Updates fails { TlError } {
+    let outer = TlCursor.new()
+    if raw.len() >= 4 && read_u32_le(raw, 0) == CID_GZIP_PACKED {
+        let unpacked: Vec<u8> = []
+        let inner = outer.unpack_gzip_into(raw, mut unpacked)?
+        outer.expect_eof(raw)?
+        let res = blueblood.tl.Updates.decode(mut inner, unpacked)?
+        inner.expect_eof(unpacked)?
+        res
+    } else {
+        let res = blueblood.tl.Updates.decode(mut outer, raw)?
+        outer.expect_eof(raw)?
+        res
+    }
+}

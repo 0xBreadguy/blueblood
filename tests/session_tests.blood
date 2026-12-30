@@ -1,0 +1,842 @@
+namespace blueblood
+
+priv fn exchange_frames(mut client: Connection, mut peer: Connection)
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    let one = Vec.filled<u8>(8, 0x41)
+    let two = Vec.filled<u8>(516, 0x17)
+    client.send_frame(one)?
+    client.send_frame(two)?
+    assert peer.recv_frame()? == .Some(one.clone())
+    assert peer.recv_frame()? == .Some(two.clone())
+    client.read_size = 3
+    peer.send_frame(two)?
+    peer.send_frame(one)?
+    assert client.recv_frame()? == .Some(two.clone())
+    assert client.recv_frame()? == .Some(one.clone())
+}
+
+test "Connection handles split headers and coalesced frames in all plain and obfuscated modes" {
+    provide { std.sys.Host, LibCrypto } {
+        let modes: Vec<TransportKind> = [.Abridged, .Intermediate, .Full]
+        for kind in modes {
+            let (a, b) = local_pair()?
+            let client = Connection.new(move a, kind)
+            defer Connection.close(move client)
+            let peer = Connection.new(move b, kind)
+            defer Connection.close(move peer)
+            peer.init = true
+            if kind != .Full {
+                let data = Vec.filled<u8>(8, 77)
+                client.send_frame(data)?
+                let size: u64 = if kind == .Abridged { 1 } else { 4 }
+                let tag = std.bytes.Bytes.new()
+                recv_at_least(peer.fd, mut tag, size, 1)?
+                assert tag.byte(0) == if kind == .Abridged { 0xefu8 } else { 0xeeu8 }
+                assert peer.recv_frame()? == .Some(move data)
+            }
+            exchange_frames(mut client, mut peer)?
+            if kind != .Full {
+                let (x, y) = local_pair()?
+                let tx = {
+                    errdefer std.sys.Net.close_quiet(move y)
+                    Connection.obfuscated(move x, kind)?
+                }
+                defer Connection.close(move tx)
+                let rx = Connection.accept_obfuscated(move y)?
+                defer Connection.close(move rx)
+                exchange_frames(mut tx, mut rx)?
+            }
+        }
+    }
+}
+
+test "session correlates pongs and batches acknowledgements under a controlled clock" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x45; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 42)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let req = m.ping_delay_disconnect(727, 60, mut buf)?
+        let pong = std.bytes.Bytes.new()
+        pong.push_u32_le(CID_PONG)
+        pong.push_u64_le(req)
+        pong.push_u64_le(727)
+        let packet = server_message(mut ak, m.session_id, 42, req + 1, 0, pong.view_of())?
+        let events = m.receive(mut packet)?
+        assert events.len() == 1 && events[0] is .Pong { request_id, ping_id: 727 } && request_id == req
+        assert !m.in_flight(req) && m.pending_acks() == 0
+        let update: [u8; 4] = [1, 2, 3, 4]
+        let next = server_message(mut ak, m.session_id, 42, req + 3, 1, update)?
+        let _ = m.receive(mut next)?
+        assert m.pending_acks() == 1
+        buf.clear()
+        assert m.flush_acks(mut buf)?
+        assert !m.flush_acks(mut buf)?
+        let n = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, n))?
+        assert read_u32_le(buf.view_of(), 56) == CID_MSGS_ACK
+        assert read_u64_le(buf.view_of(), 68) == req + 3
+    }
+}
+
+priv fn handshake_pair(mut client: Connection, mut peer: Connection) -> (EncryptedMtp, AuthKey)
+    needs { LibCrypto, std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, TransportError, StreamError, AuthError, TlError, SessionError } {
+    let e: [u8; 3] = [1, 0, 1]
+    let key = RsaPublicKey.new(auth_test_hex(TEST_RSA_N), e)?
+    let fp = key.fingerprint
+    let dc = auth_mock_new(.Healthy)
+    let q = std.bytes.Bytes.new()
+    let pq = AwaitResPq.start(2, [move key], mut q)?
+    let r1 = auth_mock_res_pq(mut dc, transfer(mut client, mut peer, q.view_of())?, fp)?
+    q.clear()
+    let dh = AwaitResPq.on_res_pq(move pq, transfer(mut peer, mut client, r1)?, mut q)?
+    let r2 = {
+        errdefer AwaitDhParams.close(move dh)
+        let response = auth_mock_dh_params(mut dc, transfer(mut client, mut peer, q.view_of())?, fp)?
+        transfer(mut peer, mut client, response)?
+    }
+    q.clear()
+    let gen = AwaitDhParams.on_dh_params(move dh, r2, mut q)?
+    let r3 = {
+        errdefer AwaitDhGen.close(move gen)
+        let response = auth_mock_dh_gen(mut dc, transfer(mut client, mut peer, q.view_of())?)?
+        transfer(mut peer, mut client, response)?
+    }
+    let (ak, salt, offset) = match move AwaitDhGen.on_dh_gen(move gen, r3)? {
+        .Complete { auth_key, salt, time_offset_s } => (move auth_key, salt, time_offset_s)
+        .Retry { next, .. } => {
+            AwaitDhGen.close(move next)
+            fail AuthError.DhGenRetry
+        }
+    }
+    let m = EncryptedMtp.new(move ak, salt)?
+    errdefer EncryptedMtp.close(move m)
+    m.clock_offset_ns = offset * 1_000_000_000
+    let server = AuthKey.from_bytes(dc.auth_key)?
+    (move m, move server)
+}
+
+test "offline DH-2048 over Obfuscated Intermediate retries salt, acks a container, decodes Layer 233 and FLOOD_WAIT" {
+    provide { std.sys.Host, LibCrypto } {
+        provide { AuthStoppedClock } {
+            let (client, peer) = obfuscated_pair()?
+            defer Connection.close(move client)
+            defer Connection.close(move peer)
+            let (m, ak) = handshake_pair(mut client, mut peer)?
+            defer EncryptedMtp.close(move m)
+            defer AuthKey.close(move ak)
+            let body = std.bytes.Bytes.new()
+            // messages.getDialogs with empty offsets, limit 100, hash 0.
+            body.push_u32_le(0xa0f4_cb4f)
+            body.resize(16, 0)
+            body.push_u32_le(0x7f3b_18ea)
+            body.push_u32_le(100)
+            body.push_u64_le(0)
+            let pkt = std.bytes.Bytes.new()
+            let rid = m.pack_request(body.view_of(), mut pkt)?
+            let first = transfer(mut client, mut peer, pkt.view_of())?
+            ak.open_packet(.ClientToServer, mut first)?
+            assert read_u64_le(first, 40) == rid && read_i64_le(first, 24) == m.salt
+            let sid = read_i64_le(first, 32)
+            let bad = std.bytes.Bytes.new()
+            bad.push_u32_le(CID_BAD_SERVER_SALT)
+            bad.push_u64_le(rid)
+            bad.push_u32_le(read_u32_le(first, 48))
+            bad.push_u32_le(48)
+            bad.push_u64_le(887)
+            let response = server_message(mut ak, sid, 887, rid + 1, 0, bad.view_of())?
+            let bad_pkt = transfer(mut peer, mut client, response)?
+            let events = m.receive(mut bad_pkt)?
+            assert events[0] is .Resend { request_id, code: 48 } && request_id == rid
+            assert m.salt == 887 && !m.in_flight(rid)
+            pkt.clear()
+            let retry = m.pack_request(body.view_of(), mut pkt)?
+            let second = transfer(mut client, mut peer, pkt.view_of())?
+            ak.open_packet(.ClientToServer, mut second)?
+            assert read_i64_le(second, 24) == 887 && read_u64_le(second, 40) == retry && retry > rid
+            assert std.crypto.ct_eq(second[56..88], body.view_of())
+
+            let session = std.bytes.Bytes.new()
+            session.push_u32_le(CID_NEW_SESSION_CREATED)
+            session.push_u64_le(retry)
+            session.push_u64_le(123)
+            session.push_u64_le(887)
+            let result = std.bytes.Bytes.new()
+            result.push_u32_le(CID_RPC_RESULT)
+            result.push_u64_le(retry)
+            result.push_bytes(std.sys.Fs.read("fixtures/dialogs_slice_tl_gz.bin")?)
+            let container = std.bytes.Bytes.new()
+            container.push_u32_le(CID_MSG_CONTAINER)
+            container.push_u32_le(2)
+            push_message(mut container, retry + 1, 1, session.view_of())
+            push_message(mut container, retry + 5, 3, result.view_of())
+            let reply = server_message(mut ak, sid, 887, retry + 9, 4, container.view_of())?
+            let received = transfer(mut peer, mut client, reply)?
+            let batch = m.receive(mut received)?
+            assert batch.len() == 2 && batch[0] is .NewSession { salt: 887, .. }
+            let .Result { request_id, body: raw } = batch[1] else { fail ServiceError.InvalidReference }
+            assert request_id == retry && !m.in_flight(retry) && m.pending_acks() == 2
+            let cursor = TlCursor.new()
+            let dialogs = blueblood.tl.MessagesDialogs.decode(mut cursor, raw)?
+            cursor.expect_eof(raw)?
+            assert dialogs is .MessagesDialogsSlice(s) && s.dialogs.len() == 100 && s.count == 1500
+
+            pkt.clear()
+            let last = m.pack_request(body.view_of(), mut pkt)?
+            let third = transfer(mut client, mut peer, pkt.view_of())?
+            ak.open_packet(.ClientToServer, mut third)?
+            let outer = third[56..56 + read_u32_le(third, 52).to_u64()]
+            let reader = TlCursor.new()
+            let entries = reader.read_msg_container(outer)?
+            reader.expect_eof(outer)?
+            assert entries.len() == 2 && entries[0].msg_id.to_u64() == last
+            assert entries[0].seq_no == 5 && entries[1].seq_no == 6 && read_i32_le(third, 48) == 6
+            let ack = entries[1].body.bytes(outer)?
+            assert read_u32_le(ack, 0) == CID_MSGS_ACK && read_u32_le(ack, 4) == CID_VECTOR
+            assert read_u32_le(ack, 8) == 2 && read_u64_le(ack, 12) == retry + 1 && read_u64_le(ack, 20) == retry + 5
+            assert m.pending_acks() == 0
+            let err = std.bytes.Bytes.new()
+            err.push_u32_le(CID_RPC_RESULT)
+            err.push_u64_le(last)
+            err.push_u32_le(CID_RPC_ERROR)
+            err.push_u32_le(420)
+            write_tl_str(mut err, "FLOOD_WAIT_42")?
+            let wire = server_message(mut ak, sid, 887, retry + 13, 5, err.view_of())?
+            let failed = transfer(mut peer, mut client, wire)?
+            let errors = m.receive(mut failed)?
+            assert errors[0] is .Error { request_id: r, error: .FloodWait { seconds: 42 } } && r == last
+            assert !m.in_flight(last)
+        }
+    }
+}
+
+test "rpc_error numbers are exact and unknown messages survive" {
+    assert RpcError.parse(303, "PHONE_MIGRATE_4") == .PhoneMigrate { dc: 4 }
+    assert RpcError.parse(303, "FILE_MIGRATE_2") == .FileMigrate { dc: 2 }
+    assert RpcError.parse(303, "NETWORK_MIGRATE_1") == .NetworkMigrate { dc: 1 }
+    assert RpcError.parse(303, "USER_MIGRATE_5") == .UserMigrate { dc: 5 }
+    assert RpcError.parse(303, "STATS_MIGRATE_3") == .StatsMigrate { dc: 3 }
+    assert RpcError.parse(420, "FLOOD_WAIT_7") == .FloodWait { seconds: 7 }
+    assert RpcError.parse(420, "FLOOD_PREMIUM_WAIT_8") == .FloodPremiumWait { seconds: 8 }
+    assert RpcError.parse(420, "SLOWMODE_WAIT_2147483647") == .SlowmodeWait { seconds: 2147483647 }
+    assert RpcError.parse(401, "AUTH_KEY_UNREGISTERED") == .AuthKeyUnregistered
+    let invalid: Vec<str> = ["FLOOD_WAIT_", "FLOOD_WAIT_4294967296", "PHONE_MIGRATE_-2", "FILE_MIGRATE_1x", "UNKNOWN",
+        "NETWORK_MIGRATE_", "USER_MIGRATE_-2", "STATS_MIGRATE_1x", "SLOWMODE_WAIT_2147483648", "FLOOD_PREMIUM_WAIT_"]
+    for s in invalid {
+        assert RpcError.parse(500, s.clone()) == .Other { code: 500, message: s.clone() }
+    }
+}
+
+test "authenticated bad messages correct both clock directions and future_salts selects a valid bare salt" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x12; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 42)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let request = std.bytes.Bytes.new()
+        request.push_u32_le(CID_GET_FUTURE_SALTS)
+        request.push_u32_le(2)
+        let buf = std.bytes.Bytes.new()
+        let times: Vec<u64> = [1693437140, 1693436741]
+        for i in 0..2 {
+            buf.clear()
+            let req = m.pack_request(request.view_of(), mut buf)?
+            let bad = std.bytes.Bytes.new()
+            bad.push_u32_le(CID_BAD_MSG_NOTIFICATION)
+            bad.push_u64_le(req)
+            bad.push_u32_le((2 * i + 1).to_u32())
+            bad.push_u32_le((16 + i).to_u32())
+            let id = (times[i] << 32) | 1
+            let msg = server_message(mut ak, m.session_id, 42, id, 0, bad.view_of())?
+            let damaged = msg.clone()
+            damaged[12] ^= 1u8
+            let before = m.clock_offset_ns
+            assert try { let _ = m.receive(mut damaged)?; false } catch { CryptoError.MessageKeyMismatch => true, _ => ? }
+            assert m.clock_offset_ns == before && m.in_flight(req)
+            let events = m.receive(mut msg)?
+            assert events[0] is .Resend { request_id, .. } && request_id == req
+            assert m.clock_offset_ns == (times[i].to_i64() - 1693436740) * 1_000_000_000
+        }
+        buf.clear()
+        let req = m.pack_request(request.view_of(), mut buf)?
+        assert req >> 32 == times[1]
+        let salts = std.bytes.Bytes.new()
+        salts.push_u32_le(CID_FUTURE_SALTS)
+        salts.push_u64_le(req)
+        salts.push_u32_le(times[1].to_u32())
+        salts.push_u32_le(2)
+        for i in 0..2 {
+            salts.push_u32_le((times[1] + 60 * i).to_u32())
+            salts.push_u32_le((times[1] + 60 * (i + 1)).to_u32())
+            salts.push_u64_le(55 + i)
+        }
+        let msg = server_message(mut ak, m.session_id, 42, req + 1, 0, salts.view_of())?
+        let events = m.receive(mut msg)?
+        assert events[0] is .FutureSalts { salts: list, .. } && list.len() == 2
+        assert m.salt == 55 && !m.in_flight(req)
+        m.clock_offset_ns += 60_000_000_000
+        buf.clear()
+        let _ = m.pack_request(request.view_of(), mut buf)?
+        assert m.salt == 56
+    }
+}
+
+test "renew_session restarts the counters and replay window but keeps the key, salts and clock" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x21; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 42)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let buf = std.bytes.Bytes.new()
+        let salts_query = std.bytes.Bytes.new()
+        salts_query.push_u32_le(CID_GET_FUTURE_SALTS)
+        salts_query.push_u32_le(1)
+        let ask = m.pack_request(salts_query.view_of(), mut buf)?
+        let now = ask >> 32
+        let salts = std.bytes.Bytes.new()
+        salts.push_u32_le(CID_FUTURE_SALTS)
+        salts.push_u64_le(ask)
+        salts.push_u32_le(now.to_u32())
+        salts.push_u32_le(1)
+        salts.push_u32_le((now + 60).to_u32())
+        salts.push_u32_le((now + 120).to_u32())
+        salts.push_u64_le(77)
+        let old_sid = m.session_id
+        let wire = server_message(mut ak, old_sid, 42, ask + 1, 0, salts.view_of())?
+        let _ = m.receive(mut wire)?
+        let update: [u8; 4] = [9, 9, 9, 9]
+        let pushed = server_message(mut ak, old_sid, 42, ask + 5, 1, update)?
+        let late = pushed.clone()
+        let _ = m.receive(mut pushed)?
+        assert m.pending_acks() == 1
+        assert m.flush_acks(mut buf)?
+        let again = server_message(mut ak, old_sid, 42, ask + 9, 1, update)?
+        let _ = m.receive(mut again)?
+        let lost = m.pack_request(query, mut buf)?
+        let last = server_message(mut ak, old_sid, 42, ask + 13, 1, update)?
+        let _ = m.receive(mut last)?
+        m.clock_offset_ns = 5_000_000_000
+        assert m.in_flight(lost) && m.pending_acks() == 1
+        assert m.state.standalone.len() == 1 && m.state.received_ids.len() == 4
+
+        m.renew_session()?
+        assert m.session_id != old_sid && m.last_sent_id == 0 && m.sent_content == 0
+        assert !m.in_flight(lost) && m.pending_acks() == 0
+        assert m.state.flights.is_empty() && m.state.standalone.is_empty()
+        assert m.state.received_ids.is_empty() && m.state.min_window_id == 0
+        assert m.salt == 42 && m.clock_offset_ns == 5_000_000_000
+        assert try { let _ = m.receive(mut late)?; false } catch { SessionError.WrongSession => true, _ => ? }
+
+        // The first request has sequence number 1, and the same server ID is fresh again.
+        buf.clear()
+        let first = m.pack_request(query, mut buf)?
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, buf.len()))?
+        assert read_i64_le(buf.view_of(), 32) == m.session_id && read_i32_le(buf.view_of(), 48) == 1
+        let reply = server_message(mut ak, m.session_id, 42, ask + 5, 1, update)?
+        let events = m.receive(mut reply)?
+        assert events[0] is .Message { .. } && m.in_flight(first)
+        // The fetched salt still takes over when its window opens.
+        m.clock_offset_ns = 60_000_000_000
+        buf.clear()
+        let _ = m.pack_request(query, mut buf)?
+        assert m.salt == 77
+    }
+}
+
+priv fn gzip_object(data: [u8]) -> Vec<u8> fails { TlError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(CID_GZIP_PACKED)
+    write_tl_bytes(mut out, std.compress.gzip.compress(data))?
+    out.into_vec()
+}
+
+/// `bad_server_salt` for the client message `id`.
+priv fn bad_salt(id: u64, seq: u32, salt: u64) -> std.bytes.Bytes {
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(CID_BAD_SERVER_SALT)
+    bad.push_u64_le(id)
+    bad.push_u32_le(seq)
+    bad.push_u32_le(48)
+    bad.push_u64_le(salt)
+    bad
+}
+
+test "invalid inner messages roll back the whole batch, but delayed or repeated entries don't block siblings" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x13; 256]
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let empty = std.bytes.Bytes.new()
+        empty.push_u32_le(CID_MSG_CONTAINER)
+        empty.push_u32_le(0)
+        for fault in 0..10 {
+            let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 99)?
+            defer EncryptedMtp.close(move m)
+            let buf = std.bytes.Bytes.new()
+            let req = m.pack_request(query, mut buf)?
+            let first = bad_salt(req, 1, 101)
+            let container = std.bytes.Bytes.new()
+            container.push_u32_le(CID_MSG_CONTAINER)
+            container.push_u32_le(2)
+            push_message(mut container, req + 1, 1, first.view_of())
+            let id = match fault {
+                0 => req + 2
+                1 => req + 1
+                2 => req + 11
+                3 => req - (301u64 << 32) + 3
+                _ => req + 3
+            }
+            let seq: i32 = if fault == 4 { -1 } else if fault == 8 { 5 } else { 3 }
+            let tail = match fault {
+                5 => gzip_object(empty.view_of())?
+                6 => gzip_object(gzip_object(gzip_object(query)?)?)?
+                7 => empty.view_of().to_vec()
+                9 => {
+                    // Unknown request with no result body must roll back the salt change too.
+                    let truncated = std.bytes.Bytes.new()
+                    truncated.push_u32_le(CID_RPC_RESULT)
+                    truncated.push_u64_le(req + 4)
+                    truncated.into_vec()
+                }
+                _ => query[0..4].to_vec()
+            }
+            push_message(mut container, id, seq, tail)
+            let packet = server_message(mut ak, m.session_id, 99, req + 9, 4, container.view_of())?
+            let replay = packet.clone()
+            let result: Option<Vec<SessionEvent>> = try m.receive(mut packet)
+            if fault == 1 || fault == 3 {
+                let .Some(events) = result else { fail ServiceError.InvalidReference }
+                assert events[0] is .Resend { request_id, code: 48 } && request_id == req
+                if fault == 1 {
+                    assert events.len() == 1
+                } else {
+                    assert events.len() == 2 && events[1] is .Message { id: delayed, .. } && delayed == id
+                }
+                assert m.salt == 101 && m.pending_acks() == 2 && !m.in_flight(req)
+                // A replayed envelope still fails as a whole
+                assert try { let _ = m.receive(mut replay)?; false } catch { SessionError.Replay => true, _ => ? }
+                assert m.pending_acks() == 2
+            } else {
+                assert result.is_none()
+                assert m.salt == 99 && m.pending_acks() == 0 && m.in_flight(req)
+                let ok = server_message(mut ak, m.session_id, 99, req + 1, 0, gzip_object(first.view_of())?)?
+                let events = m.receive(mut ok)?
+                assert events[0] is .Resend { .. } && m.salt == 101 && !m.in_flight(req)
+            }
+        }
+    }
+}
+
+test "a fresh container delivers an unseen result more than 300 seconds old" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x23; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let req = m.pack_request(query, mut buf)?
+        let result = std.bytes.Bytes.new()
+        result.push_u32_le(CID_RPC_RESULT)
+        result.push_u64_le(req)
+        result.push_bytes(query)
+        m.clock_offset_ns = 301_000_000_000
+        let old = server_message(mut ak, m.session_id, 5, req + 1, 1, result.view_of())?
+        assert try { let _ = m.receive(mut old)?; false } catch { SessionError.BadMessageId => true, _ => ? }
+        assert m.in_flight(req) && m.pending_acks() == 0
+        let container = std.bytes.Bytes.new()
+        container.push_u32_le(CID_MSG_CONTAINER)
+        container.push_u32_le(1)
+        push_message(mut container, req + 1, 1, result.view_of())
+        let fresh = server_message(mut ak, m.session_id, 5, req + (301u64 << 32) + 3, 2, container.view_of())?
+        let events = m.receive(mut fresh)?
+        assert events.len() == 1 && events[0] is .Result { request_id, .. } && request_id == req
+        assert !m.in_flight(req) && m.pending_acks() == 1
+    }
+}
+
+test "a repeated result is acknowledged and dropped without losing its container" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x14; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let req = m.pack_request(query, mut buf)?
+        let forgotten = m.pack_request(query, mut buf)?
+        assert m.forget_request(forgotten) && !m.in_flight(forgotten) && !m.forget_request(forgotten)
+        let container = std.bytes.Bytes.new()
+        container.push_u32_le(CID_MSG_CONTAINER)
+        container.push_u32_le(4)
+        // The same answer under two message IDs, an answer nobody waits for, and an update
+        for (i, target) in [(0u64, req), (1u64, req), (2u64, forgotten)] {
+            let result = std.bytes.Bytes.new()
+            result.push_u32_le(CID_RPC_RESULT)
+            result.push_u64_le(target)
+            result.push_bytes(query)
+            push_message(mut container, forgotten + 1 + 4 * i, 1, result.view_of())
+        }
+        push_message(mut container, forgotten + 13, 1, query)
+        let packet = server_message(mut ak, m.session_id, 5, forgotten + 17, 2, container.view_of())?
+        let events = m.receive(mut packet)?
+        assert events.len() == 2 && events[0] is .Result { request_id, .. } && request_id == req
+        assert events[1] is .Message { id, .. } && id == forgotten + 13
+        assert m.pending_acks() == 4
+    }
+}
+
+test "a late pong for a forgotten ping leaves its sibling update intact" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x24; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let req = m.ping_delay_disconnect(727, 60, mut buf)?
+        assert m.forget_request(req)
+        let pong = std.bytes.Bytes.new()
+        pong.push_u32_le(CID_PONG)
+        pong.push_u64_le(req)
+        pong.push_u64_le(727)
+        let container = std.bytes.Bytes.new()
+        container.push_u32_le(CID_MSG_CONTAINER)
+        container.push_u32_le(2)
+        push_message(mut container, req + 1, 1, [1, 2, 3, 4])
+        push_message(mut container, req + 3, 0, pong.view_of())
+        let packet = server_message(mut ak, m.session_id, 5, req + 5, 2, container.view_of())?
+        let events = m.receive(mut packet)?
+        assert events.len() == 1 && events[0] is .Message { id, .. } && id == req + 1
+        assert m.pending_acks() == 1
+    }
+}
+
+test "forgotten future_salts replies are validated without installing salts" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x25; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let request = std.bytes.Bytes.new()
+        request.push_u32_le(CID_GET_FUTURE_SALTS)
+        request.push_u32_le(1)
+        let req = m.pack_request(request.view_of(), mut buf)?
+        assert m.forget_request(req)
+        let now = (req >> 32).to_u32()
+        for until in [now, now + 60] {
+            let salts = std.bytes.Bytes.new()
+            salts.push_u32_le(CID_FUTURE_SALTS)
+            salts.push_u64_le(req)
+            salts.push_u32_le(now)
+            salts.push_u32_le(1)
+            salts.push_u32_le(now)
+            salts.push_u32_le(until)
+            salts.push_u64_le(55)
+            let packet = server_message(mut ak, m.session_id, 5, req + 1, 0, salts.view_of())?
+            if until == now {
+                assert try { let _ = m.receive(mut packet)?; false } catch { ServiceError.InvalidSalt => true, _ => ? }
+            } else {
+                assert m.receive(mut packet)?.is_empty()
+            }
+            assert m.salt == 5
+        }
+    }
+}
+
+test "a rejection of a forgotten inner request leaves the piggybacked acks alone" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x26; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let update = server_message(mut ak, m.session_id, 5, (1_693_436_740u64 << 32) | 1, 1, query)?
+        let _ = m.receive(mut update)?
+        let buf = std.bytes.Bytes.new()
+        assert m.pending_acks() == 1
+        let req = m.pack_request(query, mut buf)?
+        assert m.forget_request(req)
+        let bad = std.bytes.Bytes.new()
+        bad.push_u32_le(CID_BAD_MSG_NOTIFICATION)
+        bad.push_u64_le(req)
+        bad.push_u32_le(1)
+        bad.push_u32_le(32)
+        let packet = server_message(mut ak, m.session_id, 5, req + 13, 0, bad.view_of())?
+        assert m.receive(mut packet)?.is_empty() && m.pending_acks() == 0
+    }
+}
+
+test "a rejected flush_acks packet restores its acks and applies the new salt" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x15; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 7)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let base = next_client_msg_id(0)
+        let update = server_message(mut ak, m.session_id, 7, base + 1, 1, query)?
+        let _ = m.receive(mut update)?
+        let buf = std.bytes.Bytes.new()
+        assert m.flush_acks(mut buf)? && m.pending_acks() == 0
+        let n = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, n))?
+        let sent = read_u64_le(buf.view_of(), 40)
+        let seq = read_u32_le(buf.view_of(), 48)
+
+        // A wrong sequence number or an ID we never sent is still refused
+        let wrong_seq = server_message(mut ak, m.session_id, 7, base + 5, 0, bad_salt(sent, seq + 2, 33).view_of())?
+        assert try { let _ = m.receive(mut wrong_seq)?; false } catch { ServiceError.InvalidSequence => true, _ => ? }
+        let unknown = server_message(mut ak, m.session_id, 7, base + 5, 0, bad_salt(sent + 4, seq, 33).view_of())?
+        assert try { let _ = m.receive(mut unknown)?; false } catch { ServiceError.UnknownRequest { .. } => true, _ => ? }
+        assert m.salt == 7 && m.pending_acks() == 0
+
+        let notice = server_message(mut ak, m.session_id, 7, base + 5, 0, bad_salt(sent, seq, 33).view_of())?
+        assert m.receive(mut notice)?.is_empty()
+        assert m.salt == 33 && m.pending_acks() == 1
+        buf.clear()
+        assert m.flush_acks(mut buf)?
+        let again = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, again))?
+        assert read_i64_le(buf.view_of(), 24) == 33 && read_u64_le(buf.view_of(), 68) == base + 1
+
+        // A pong carries no acks but can be rejected the same way
+        buf.clear()
+        m.pack_pong(base + 5, 1, mut buf)?
+        let len = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, len))?
+        let pong = read_u64_le(buf.view_of(), 40)
+        let retry = server_message(mut ak, m.session_id, 33, base + 9, 0, bad_salt(pong, 0, 44).view_of())?
+        assert m.receive(mut retry)?.is_empty() && m.salt == 44 && m.pending_acks() == 0
+    }
+}
+
+test "a reply repairs a slow clock, and a contained notification repairs a fast one" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x16; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let server_now = 1_693_436_740u64 << 32
+        m.clock_offset_ns = -60_000_000_000
+        let buf = std.bytes.Bytes.new()
+        let req = m.pack_request(query, mut buf)?
+        assert req >> 32 == 1_693_436_680
+
+        // An update proves nothing about our clock, so it stays outside the window
+        let update = server_message(mut ak, m.session_id, 5, server_now | 1, 1, query)?
+        assert try { let _ = m.receive(mut update)?; false } catch { SessionError.BadMessageId => true, _ => ? }
+        assert m.clock_offset_ns == -60_000_000_000
+
+        let result = std.bytes.Bytes.new()
+        result.push_u32_le(CID_RPC_RESULT)
+        result.push_u64_le(req)
+        result.push_bytes(query)
+        let reply = server_message(mut ak, m.session_id, 5, server_now | 1, 1, result.view_of())?
+        let events = m.receive(mut reply)?
+        assert events[0] is .Result { request_id, .. } && request_id == req
+        assert m.clock_offset_ns == 0
+
+        // 400 s fast: the notification looks stale until it has corrected the clock
+        m.clock_offset_ns = 400_000_000_000
+        buf.clear()
+        assert m.pending_acks() == 1 && m.flush_acks(mut buf)?
+        buf.clear()
+        let early = m.pack_request(query, mut buf)?
+        let bad = std.bytes.Bytes.new()
+        bad.push_u32_le(CID_BAD_MSG_NOTIFICATION)
+        bad.push_u64_le(early)
+        bad.push_u32_le(3)
+        bad.push_u32_le(17)
+        let container = std.bytes.Bytes.new()
+        container.push_u32_le(CID_MSG_CONTAINER)
+        container.push_u32_le(1)
+        push_message(mut container, server_now | 5, 0, bad.view_of())
+        let notice = server_message(mut ak, m.session_id, 5, server_now | 9, 2, container.view_of())?
+        let fixed = m.receive(mut notice)?
+        assert fixed[0] is .Resend { request_id: r, code: 17 } && r == early
+        assert m.clock_offset_ns >= 0 && m.clock_offset_ns < 1_000_000_000
+    }
+}
+
+test "a full 1024-message container fits the replay window and a larger one is refused" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x17; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let base = next_client_msg_id(0) + 1
+        for (count, outer) in [(1025u64, base + 8192), (1024u64, base + 8192), (1024u64, base + 8196)] {
+            let container = std.bytes.Bytes.new()
+            container.push_u32_le(CID_MSG_CONTAINER)
+            container.push_u32_le(count.to_u32())
+            // Newest first, so an entry evicted by its own container would look replayed
+            for i in 0..count { push_message(mut container, base + 4 * (count - 1 - i), 0, query) }
+            let packet = server_message(mut ak, m.session_id, 5, outer, 0, container.view_of())?
+            let got: Option<Vec<SessionEvent>> = try m.receive(mut packet)
+            if count == 1025 {
+                assert got.is_none()
+            } else {
+                // The second envelope repeats every entry, and the window still knows them all
+                let .Some(events) = got else { fail ServiceError.InvalidReference }
+                assert events.len() == if outer == base + 8192 { 1024 } else { 0 }
+            }
+        }
+    }
+}
+
+test "pack_request refuses wrappers that would hide what is being sent" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x18; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 5)?
+        defer EncryptedMtp.close(move m)
+        for cid in [CID_MSG_CONTAINER, CID_MSGS_ACK, CID_GZIP_PACKED, CID_MSG_COPY] {
+            let body = std.bytes.Bytes.new()
+            body.push_u32_le(cid)
+            body.push_u32_le(0)
+            let out = std.bytes.Bytes.new()
+            assert try { let _ = m.pack_request(body.view_of(), mut out)?; false } catch { SessionError.InvalidBodyLength => true, _ => ? }
+            assert out.is_empty()
+        }
+    }
+}
+
+test "a standalone acknowledgement repairs a 60 second slow clock without completing the request" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x27; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 7)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        m.clock_offset_ns = -60_000_000_000
+        let now = 1_693_436_740u64 << 32
+        let update = server_message(mut ak, m.session_id, 7, (now - (60u64 << 32)) | 1, 1, [1, 2, 3, 4])?
+        let _ = m.receive(mut update)?
+        let req = m.pack_request([1, 2, 3, 4], mut buf)?
+        let n = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, n))?
+        let outer = read_u64_le(buf.view_of(), 40)
+        assert outer != req
+        let standalone = m.pack_request([1, 2, 3, 4], mut buf)?
+        assert m.forget_request(standalone)
+        for (id, target) in [(1u64, req), (5u64, outer), (9u64, standalone)] {
+            m.clock_offset_ns = -60_000_000_000
+            let ack = std.bytes.Bytes.new()
+            ack.push_u32_le(CID_MSGS_ACK)
+            ack.push_u32_le(CID_VECTOR)
+            ack.push_u32_le(1)
+            ack.push_u64_le(target)
+            let packet = server_message(mut ak, m.session_id, 7, now | id, 0, ack.view_of())?
+            let events = m.receive(mut packet)?
+            assert events[0] is .Acknowledged { ids } && ids[0] == target
+            assert m.clock_offset_ns >= 0 && m.clock_offset_ns < 1_000_000_000 && m.in_flight(req)
+        }
+    }
+}
+
+test "server acknowledgement keeps the RPC outstanding and outer rejection maps to its inner request" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x22; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 7)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let buf = std.bytes.Bytes.new()
+        let query: [u8; 4] = [1, 2, 3, 4]
+        let req = m.pack_request(query, mut buf)?
+        let ack = std.bytes.Bytes.new()
+        ack.push_u32_le(CID_MSGS_ACK)
+        ack.push_u32_le(CID_VECTOR)
+        ack.push_u32_le(1)
+        ack.push_u64_le(req)
+        let packet = server_message(mut ak, m.session_id, 7, req + 1, 0, ack.view_of())?
+        let seen = m.receive(mut packet)?
+        assert seen[0] is .Acknowledged { ids } && ids[0] == req && m.in_flight(req)
+        let update = server_message(mut ak, m.session_id, 7, req + 3, 1, query)?
+        let _ = m.receive(mut update)?
+        buf.clear()
+        let inner = m.pack_request(query, mut buf)?
+        let n = buf.len()
+        ak.open_packet(.ClientToServer, mut buf.slice_mut(0, n))?
+        let bad = std.bytes.Bytes.new()
+        bad.push_u32_le(CID_BAD_SERVER_SALT)
+        bad.push_u64_le(read_u64_le(buf.view_of(), 40))
+        bad.push_u32_le(read_u32_le(buf.view_of(), 48))
+        bad.push_u32_le(48)
+        bad.push_u64_le(33)
+        let notice = server_message(mut ak, m.session_id, 7, req + 5, 0, bad.view_of())?
+        let result = m.receive(mut notice)?
+        assert result[0] is .Resend { request_id, .. } && request_id == inner
+        assert !m.in_flight(inner) && m.in_flight(req) && m.salt == 33
+        assert m.pending_acks() == 1
+    }
+}
+
+test "Connection distinguishes orderly EOF from a partial frame and stops after truncation" {
+    provide { std.sys.Host, LibCrypto } {
+        let (a, b) = local_pair()?
+        let receiver = Connection.new(move a, .Intermediate)
+        defer Connection.close(move receiver)
+        std.sys.Net.close_quiet(move b)
+        assert receiver.recv_frame()?.is_none()
+
+        let (x, y) = local_pair()?
+        let partial = Connection.new(move x, .Intermediate)
+        defer Connection.close(move partial)
+        {
+            defer std.sys.Net.close_quiet(move y)
+            let prefix: [u8; 6] = [8, 0, 0, 0, 42, 42]
+            send_all(y, prefix)?
+        }
+        assert try {
+            let _ = partial.recv_frame()?
+            false
+        } catch {
+            StreamError.UnexpectedEof { have: 6, need: 12 } => true
+            _ => ?
+        }
+        assert try { let _ = partial.recv_frame()?; false } catch { TransportError.BadHeader => true, _ => ? }
+    }
+}
+
+test "server ping produces a non-content pong without an outstanding RPC" {
+    provide { LibCrypto, AuthStoppedClock, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x55; 256]
+        let m = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 17)?
+        defer EncryptedMtp.close(move m)
+        let ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move ak)
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(CID_PING)
+        body.push_u64_le(999)
+        let mid = next_client_msg_id(0) + 3
+        let msg = server_message(mut ak, m.session_id, 17, mid, 0, body.view_of())?
+        let events = m.receive(mut msg)?
+        let .Ping { id, ping_id, disconnect_delay: .None } = events[0] else { fail ServiceError.InvalidReference }
+        let out = std.bytes.Bytes.new()
+        m.pack_pong(id, ping_id, mut out)?
+        let n = out.len()
+        ak.open_packet(.ClientToServer, mut out.slice_mut(0, n))?
+        assert read_u32_le(out.view_of(), 48) == 0 && !m.in_flight(read_u64_le(out.view_of(), 40))
+        assert read_u32_le(out.view_of(), 56) == CID_PONG && read_u64_le(out.view_of(), 60) == mid
+        assert read_u64_le(out.view_of(), 68) == 999
+    }
+}

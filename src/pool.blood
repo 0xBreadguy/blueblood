@@ -1,0 +1,997 @@
+namespace blueblood
+
+priv const CONNECT_NS: u64 = 15_000_000_000
+/// How long peer, update and salt changes may wait to share one snapshot.
+priv const SNAPSHOT_BATCH_NS: u64 = 1_000_000_000
+/// How soon to offer a snapshot again while its consumer is busy.
+priv const SNAPSHOT_RETRY_NS: u64 = 50_000_000
+
+priv linear struct DcSlot {
+    sender: Sender
+    phase: Phase
+    endpoints: Vec<DcEndpoint>
+    active: bool = false
+    attempt: u32 = 0
+    /// Which endpoint to dial. Unlike `attempt`, it never stops at the retry limit.
+    dial_index: u32 = 0
+    deadline: u64 = 0
+    source: Option<std.sync.WaitSource> = .None
+    dirty: bool = false
+    new_key: bool = false
+    /// Where the last authorization request ends in this connection's stream. It outlives the
+    /// job, whose bytes stay buffered after a timeout.
+    auth_tx_end: u64 = 0
+}
+
+priv fn detach(move phase: Phase) -> Option<EncryptedMtp> needs { LibCrypto, std.sys.Net } {
+    match move phase {
+        .Down { mtp, .. } => return move mtp
+        .Dialing { fd, mtp, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return move mtp
+        }
+        .ResPq { conn, .. } => Connection.close(move conn)
+        .DhParams { conn, hs } => {
+            AwaitDhParams.close(move hs)
+            Connection.close(move conn)
+        }
+        .DhGen { conn, hs } => {
+            AwaitDhGen.close(move hs)
+            Connection.close(move conn)
+        }
+        .Ready { conn, mtp, .. } => {
+            Connection.close(move conn)
+            return .Some(move mtp)
+        }
+    }
+    .None
+}
+
+priv fn close_phase(move phase: Phase) needs { LibCrypto, std.sys.Net } {
+    if detach(move phase) is .Some(m) { EncryptedMtp.close(move m) }
+}
+
+priv fn close_slot(move d: DcSlot) needs { LibCrypto, std.sys.Net } {
+    let DcSlot { sender, phase, .. } = move d
+    Sender.close(move sender)
+    close_phase(move phase)
+}
+
+priv fn DcSlot.take_phase(mut d: DcSlot) -> Phase {
+    std.mem.replace(mut d.phase, .Down { mtp: .None, retry_at_ns: 0, attempt: 0 })
+}
+
+priv fn DcSlot.put(mut d: DcSlot, move phase: Phase) needs { LibCrypto, std.sys.Net } {
+    close_phase(std.mem.replace(mut d.phase, move phase))
+}
+
+/// Drops the key and every caller but keeps the endpoints.
+priv fn DcSlot.forget(mut d: DcSlot, err: InvokeError) needs { LibCrypto, std.sys.Net } {
+    d.sender.cancel_all(err)
+    d.put(.Down { mtp: .None, retry_at_ns: 0, attempt: 0 })
+    d.active = false
+    d.attempt = 0
+    d.sender.init_after = 0
+    d.sender.lagged = false
+}
+
+priv fn disconnect_slot(mut d: DcSlot, now: u64, home: bool, missing_key: bool)
+    needs { LibCrypto, std.sys.Net } {
+    // Packing alone does not mean the peer could have seen a request.
+    if d.phase is .Ready { conn, .. } {
+        for i in 0..d.sender.jobs.len() {
+            if d.sender.jobs[i].write_start >= conn.written { d.sender.jobs[i].wire = .None }
+        }
+    }
+    let mtp = detach(d.take_phase())
+    d.auth_tx_end = 0
+    d.dial_index = d.dial_index.wrapping_add(1)
+    if missing_key && home {
+        d.sender.cancel_all(.AuthRequired)
+        d.active = false
+    } else {
+        d.sender.lost(std.u64.MAX, true)
+    }
+    let retry_at = d.sender.policy.retry_at_ns(now, d.attempt)
+    if retry_at.is_none() {
+        d.sender.cancel_all(.Transport)
+        // Update-only consumers have no later RPC to reactivate their home connection.
+        d.active = home && !missing_key
+    }
+    if !d.active { d.attempt = 0 }
+    else if retry_at.is_some() { d.attempt += 1 }
+    let at = if d.active { retry_at ?? now.saturating_add(d.sender.policy.max_backoff_ns) } else { 0u64 }
+    if missing_key && !home {
+        if move mtp is .Some(m) { EncryptedMtp.close(move m) }
+        d.dirty = true
+        d.put(.Down { mtp: .None, retry_at_ns: at, attempt: d.attempt })
+    } else { d.put(.Down { mtp: move mtp, retry_at_ns: at, attempt: d.attempt }) }
+}
+
+priv fn is_auth_request(body: [u8]) -> bool {
+    let cid = read_u32_le(body, 0)
+    cid == blueblood.tl.CID_AuthImportAuthorization || cid == blueblood.tl.CID_AuthExportAuthorization
+}
+
+/// Takes back the previous account's authorizations. One still in the write buffer, even if its
+/// job already timed out, can only be stopped by dropping the connection.
+priv fn DcSlot.cancel_auth(mut d: DcSlot, now: u64) needs { LibCrypto, std.sys.Net } {
+    let packed: Vec<u64> = []
+    let i = d.sender.jobs.len()
+    while i > 0 {
+        i -= 1
+        if !is_auth_request(d.sender.jobs[i].job.body) { continue }
+        let .Some(p) = d.sender.jobs.try_remove(i) else { continue }
+        let Pending { job, wire, .. } = move p
+        Job.cancel_with(move job, .AuthRequired)
+        if wire is .Some(id) { packed.push(id) }
+    }
+    match move d.take_phase() {
+        .Ready { conn, mtp, init_acked, init_req_id } => {
+            for id in packed { let _ = mtp.forget_request(id) }
+            if !packed.is_empty() { d.sender.saturated = false }
+            let unwritten = conn.written < d.auth_tx_end
+            d.auth_tx_end = 0
+            d.put(.Ready { conn: move conn, mtp: move mtp, init_acked: init_acked, init_req_id: init_req_id })
+            if unwritten { disconnect_slot(mut d, now, true, false) }
+        }
+        other => d.put(move other)
+    }
+}
+
+priv fn DcSlot.address(d: DcSlot) -> Option<std.sys.SocketAddr> {
+    // Media and ordinary requests share one general key per DC.
+    let candidates: Vec<std.sys.SocketAddr> = []
+    for ep in d.endpoints {
+        if ep.media_only { continue }
+        if (try std.sys.SocketAddr.parse_ip(ep.ip, ep.port)) is .Ok(addr) { candidates.push(addr) }
+    }
+    if candidates.is_empty() { return .None }
+    .Some(candidates[d.dial_index.to_u64() % candidates.len()])
+}
+
+priv fn new_connection(move fd: std.os.Fd, cfg: ClientConfig) -> Connection
+    needs { LibCrypto, std.sys.Net, std.sys.Random } fails { TransportError } {
+    if cfg.obfuscated {
+        return Connection.obfuscated_nonblocking(move fd, cfg.transport) catch { _ => fail .BadHeader }
+    }
+    Connection.from_nonblocking(move fd, cfg.transport) catch { _ => fail .BadHeader }
+}
+
+priv fn DcSlot.enter_ready(mut d: DcSlot, move conn: Connection, move m: EncryptedMtp, now: u64)
+    needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    d.sender.reset_timers(now)
+    d.deadline = now.saturating_add(CONNECT_NS)
+    d.auth_tx_end = 0
+    let acked = false
+    let req: Option<u64> = .None
+    let result = try ready_turn(mut d.sender, mut conn, mut m, mut acked, mut req, mut d.auth_tx_end, now, false)
+    d.put(.Ready { conn: move conn, mtp: move m, init_acked: acked, init_req_id: req })
+    if result is .Err(e) { fail e }
+}
+
+priv fn DcSlot.connected(mut d: DcSlot, move fd: std.os.Fd, move mtp: Option<EncryptedMtp>,
+    cfg: ClientConfig, now: u64) needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { TransportError } {
+    let conn = new_connection(move fd, cfg) catch { _ => {
+        d.put(.Down { mtp: move mtp, retry_at_ns: 0, attempt: d.attempt })
+        fail .BadHeader
+    } }
+    d.deadline = now.saturating_add(CONNECT_NS)
+    if move mtp is .Some(m) {
+        let renewed: Option<()> = try m.renew_session()
+        if renewed.is_none() {
+            Connection.close(move conn)
+            d.put(.Down { mtp: .Some(move m), retry_at_ns: 0, attempt: d.attempt })
+            fail .BadHeader
+        }
+        d.enter_ready(move conn, move m, now)?
+        return
+    }
+    errdefer Connection.close(move conn)
+    if d.sender.dc_id <= 0 || d.sender.dc_id >= 10000 { fail .BadHeader }
+    let dc = d.sender.dc_id + (if cfg.test_mode { 10000i32 } else { 0i32 })
+    let keys = if cfg.server_keys.is_empty() { RsaPublicKey.for_dc(dc) catch { _ => fail .BadHeader } } else { cfg.server_keys.clone() }
+    let buf = std.bytes.Bytes.new()
+    let hs = AwaitResPq.start(dc, move keys, mut buf) catch { _ => fail .BadHeader }
+    conn.queue_frame(buf.view_of()) catch { _ => fail .BadHeader }
+    d.put(.ResPq { conn: move conn, hs: move hs })
+}
+
+priv fn DcSlot.dial(mut d: DcSlot, cfg: ClientConfig, now: u64, move mtp: Option<EncryptedMtp>)
+    needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let .Some(addr) = d.address() else {
+        d.sender.cancel_all(.Transport)
+        d.active = false
+        d.put(.Down { mtp: move mtp, retry_at_ns: 0, attempt: 0 })
+        return
+    }
+    let start = std.sys.Net.connect_start(addr) catch { _ => {
+        d.put(.Down { mtp: move mtp, retry_at_ns: 0, attempt: d.attempt })
+        fail .BadHeader
+    } }
+    match move start {
+        .Connected { fd } => d.connected(move fd, move mtp, cfg, now)?
+        .InProgress { fd } => d.put(.Dialing { fd: move fd, mtp: move mtp, deadline_ns: now.saturating_add(CONNECT_NS) })
+    }
+}
+
+priv fn pump_io(mut conn: Connection, signalled: bool) needs { LibCrypto, std.sys.Net } fails { TransportError } {
+    if !signalled { return }
+    if conn.has_pending_write() { let _ = conn.flush() catch { _ => fail .BadHeader } }
+    let live = conn.feed() catch { _ => fail .BadHeader }
+    if !live { fail .BadHeader }
+}
+
+priv fn send_window(acked: bool, conn: Connection) -> SendWindow {
+    if !acked { return .Initializing }
+    if conn.has_pending_write() { return .Blocked }
+    .Open
+}
+
+priv fn ready_turn(mut s: Sender, mut conn: Connection, mut m: EncryptedMtp, mut acked: bool,
+    mut req: Option<u64>, mut auth_tx_end: u64, now: u64, signalled: bool)
+    needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    pump_io(mut conn, signalled)?
+    let packets: Vec<Vec<u8>> = []
+    while conn.next_frame()? is .Some(frame) {
+        let events = m.receive(mut frame) catch { _ => fail .BadHeader }
+        for event in move events {
+            s.on_event(mut m, mut acked, mut req, move event, now, mut packets) catch { _ => fail .BadHeader }
+        }
+    }
+    s.on_timer(mut m, send_window(acked, conn), mut req, now, mut packets) catch { _ => fail .BadHeader }
+    if packets.is_empty() { return }
+    // Packet `i` spans offsets[i]..offsets[i + 1].
+    let offsets: Vec<u64> = [conn.tx_queued()]
+    for packet in packets {
+        conn.queue_frame(packet) catch { _ => fail .BadHeader }
+        offsets.push(conn.tx_queued())
+    }
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].packet_index is .Some(index) {
+            s.jobs[i].write_start = offsets[index]
+            s.jobs[i].packet_index = .None
+            if is_auth_request(s.jobs[i].job.body) { auth_tx_end = offsets[index + 1] }
+        }
+    }
+}
+
+priv fn DcSlot.step(mut d: DcSlot, cfg: ClientConfig, now: u64, signalled: bool)
+    needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    if !(d.phase is .Ready { .. }) { let _ = expire_jobs(mut d.sender, now) }
+    if !d.active { return }
+    let phase = d.take_phase()
+    match move phase {
+        .Down { mtp, retry_at_ns, attempt } => {
+            if now < retry_at_ns {
+                d.put(.Down { mtp: move mtp, retry_at_ns: retry_at_ns, attempt: attempt })
+                return
+            }
+            d.dial(cfg, now, move mtp)?
+        }
+        .Dialing { fd, mtp, deadline_ns } => {
+            if !signalled || now >= deadline_ns || (try std.sys.Net.connect_finish(fd)).is_err() {
+                d.put(.Dialing { fd: move fd, mtp: move mtp, deadline_ns: deadline_ns })
+                if signalled || now >= deadline_ns { fail .BadHeader }
+                return
+            }
+            d.connected(move fd, move mtp, cfg, now)?
+        }
+        .ResPq { conn, hs } => {
+            errdefer Connection.close(move conn)
+            if now >= d.deadline { fail .BadHeader }
+            pump_io(mut conn, signalled)?
+            let .Some(frame) = conn.next_frame()? else {
+                d.put(.ResPq { conn: move conn, hs: move hs })
+                return
+            }
+            let buf = std.bytes.Bytes.new()
+            let next = hs.on_res_pq(frame, mut buf) catch { _ => fail .BadHeader }
+            errdefer AwaitDhParams.close(move next)
+            conn.queue_frame(buf.view_of()) catch { _ => fail .BadHeader }
+            d.put(.DhParams { conn: move conn, hs: move next })
+        }
+        .DhParams { conn, hs } => {
+            errdefer Connection.close(move conn)
+            let frame = {
+                errdefer AwaitDhParams.close(move hs)
+                if now >= d.deadline { fail .BadHeader }
+                pump_io(mut conn, signalled)?
+                conn.next_frame()?
+            }
+            let .Some(packet) = frame else {
+                d.put(.DhParams { conn: move conn, hs: move hs })
+                return
+            }
+            let buf = std.bytes.Bytes.new()
+            let next = hs.on_dh_params(packet, mut buf) catch { _ => fail .BadHeader }
+            errdefer AwaitDhGen.close(move next)
+            conn.queue_frame(buf.view_of()) catch { _ => fail .BadHeader }
+            d.put(.DhGen { conn: move conn, hs: move next })
+        }
+        .DhGen { conn, hs } => {
+            let outcome = {
+                errdefer Connection.close(move conn)
+                let frame = {
+                    errdefer AwaitDhGen.close(move hs)
+                    if now >= d.deadline { fail .BadHeader }
+                    pump_io(mut conn, signalled)?
+                    conn.next_frame()?
+                }
+                let .Some(packet) = frame else {
+                    d.put(.DhGen { conn: move conn, hs: move hs })
+                    return
+                }
+                hs.on_dh_gen(packet) catch { _ => fail .BadHeader }
+            }
+            match move outcome {
+                .Complete { auth_key, salt, time_offset_s } => {
+                    let m = EncryptedMtp.new(move auth_key, salt) catch { _ => {
+                        Connection.close(move conn)
+                        fail .BadHeader
+                    } }
+                    m.clock_offset_ns = time_offset_s.saturating_mul(1_000_000_000)
+                    d.new_key = true
+                    d.enter_ready(move conn, move m, now)?
+                }
+                .Retry { next, packet } => {
+                    errdefer Connection.close(move conn)
+                    errdefer AwaitDhGen.close(move next)
+                    conn.queue_frame(packet) catch { _ => fail .BadHeader }
+                    d.put(.DhGen { conn: move conn, hs: move next })
+                }
+            }
+        }
+        .Ready { conn, mtp, init_acked, init_req_id } => {
+            let old_salt = mtp.salt
+            let offset = mtp.clock_offset_ns
+            let was_ready = init_acked
+            let result = try ready_turn(mut d.sender, mut conn, mut mtp, mut init_acked, mut init_req_id,
+                mut d.auth_tx_end, now, signalled)
+            if old_salt != mtp.salt || offset != mtp.clock_offset_ns { d.dirty = true }
+            if init_acked { d.attempt = 0 }
+            else if was_ready || d.sender.init_after > now {
+                d.deadline = std.num.max(now, d.sender.init_after).saturating_add(CONNECT_NS)
+            }
+            let timeout = !init_acked && now >= d.deadline
+            d.put(.Ready { conn: move conn, mtp: move mtp, init_acked: init_acked, init_req_id: init_req_id })
+            if result is .Err(e) { fail e }
+            if timeout { fail .BadHeader }
+        }
+    }
+}
+
+priv fn DcSlot.next_deadline_ns(d: DcSlot) -> Option<u64> {
+    if !d.active && d.sender.jobs.is_empty() { return .None }
+    if !d.active { return .Some(rpc_deadline(d.sender)) }
+    match d.phase {
+        .Down { retry_at_ns, .. } => .Some(std.num.min(retry_at_ns, rpc_deadline(d.sender)))
+        .Dialing { deadline_ns, .. } => .Some(std.num.min(deadline_ns, rpc_deadline(d.sender)))
+        .Ready { conn, init_acked, init_req_id, .. } => {
+            let due = d.sender.next_deadline_ns(send_window(init_acked, conn), init_req_id) ?? std.u64.MAX
+            .Some(if init_acked { due } else { std.num.min(due, d.deadline) })
+        }
+        _ => .Some(std.num.min(d.deadline, rpc_deadline(d.sender)))
+    }
+}
+
+priv fn DcSlot.watch(d: DcSlot, mut io: std.sync.IoSlot) -> Option<std.sync.WaitSource>
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    match d.phase {
+        .Down { .. } => .None
+        .Dialing { fd, .. } => .Some(io.io(fd.borrow(), std.sys.Interest.of(.Writable))?)
+        .Ready { conn, .. } | .ResPq { conn, .. } | .DhParams { conn, .. } | .DhGen { conn, .. } => {
+            let interest = std.sys.Interest.of(.Readable)
+            if conn.has_pending_write() { interest = interest.with(.Writable) }
+            .Some(io.io(conn.fd(), interest)?)
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum AuthStep { Export, Import, Logout }
+
+priv linear struct AuthFlight {
+    dc_id: i32
+    step: AuthStep
+    response: std.sync.Channel<Result<Vec<u8>, InvokeError>>
+    waiters: Vec<std.sync.Sink<Result<(), InvokeError>>>
+}
+
+priv fn answer(move reply: std.sync.Sink<Result<(), InvokeError>>, result: Result<(), InvokeError>) {
+    let _ = reply.try_send(result.clone())
+    std.sync.Sink.release(move reply)
+}
+
+priv fn finish_auth(move f: AuthFlight, result: Result<(), InvokeError>) {
+    let AuthFlight { response, waiters, .. } = move f
+    std.sync.Channel.release(move response)
+    waiters.drain_with { move reply => answer(move reply, result) }
+}
+
+priv linear struct SenderPool {
+    home_dc: i32
+    user_id: i64
+    peers: Vec<PeerHash>
+    state: Option<UpdateState>
+    slots: Vec<DcSlot>
+    flights: Vec<AuthFlight>
+    init: Vec<u8>
+    policy: RetryPolicy
+    obfuscated: bool
+    /// When the next snapshot is due. `std.u64.MAX` when nothing changed.
+    save_at: u64 = std.u64.MAX
+    cursor: u64 = 0
+}
+
+/// A key or home DC that is lost costs a login, so it is due at once.
+priv fn SenderPool.save_now(mut p: SenderPool) { p.save_at = 0 }
+
+priv fn SenderPool.save_soon(mut p: SenderPool) {
+    p.save_at = std.num.min(p.save_at, std.sync.wait_clock_ns().saturating_add(SNAPSHOT_BATCH_NS))
+}
+
+priv fn SenderPool.clear(mut p: SenderPool) needs { LibCrypto, std.sys.Net } {
+    // Keep routing information for a subsequent sign-in, but remove every key.
+    for i in 0..p.slots.len() { p.slots[i].forget(.Closed) }
+    let flights = std.mem.replace(mut p.flights, Vec.new_linear<AuthFlight>())
+    flights.drain_with { move f => finish_auth(move f, .Err(.Closed)) }
+    p.user_id = 0
+    p.peers.clear()
+    p.state = .None
+    p.save_now()
+}
+
+/// Another account signed in on `home`. Every other DC's key, and any authorization still in
+/// flight, belongs to the previous one.
+priv fn SenderPool.switch_user(mut p: SenderPool, home: i32) needs { LibCrypto, std.sys.Net } {
+    for i in 0..p.slots.len() {
+        if p.slots[i].sender.dc_id != home { p.slots[i].forget(.AuthRequired) }
+        else { p.slots[i].cancel_auth(std.sync.wait_clock_ns()) }
+    }
+    let i = p.flights.len()
+    while i > 0 {
+        i -= 1
+        // A logout on this DC still ends the session it shares.
+        if p.flights[i].step == .Logout && p.flights[i].dc_id == home { continue }
+        if p.flights.try_remove(i) is .Some(f) { finish_auth(move f, .Err(.AuthRequired)) }
+    }
+    p.peers.clear()
+    p.state = .None
+}
+
+priv fn close_pool(move p: SenderPool) needs { LibCrypto, std.sys.Net } {
+    let SenderPool { slots, flights, .. } = move p
+    slots.drain_with { move d => close_slot(move d) }
+    flights.drain_with { move f => finish_auth(move f, .Err(.Closed)) }
+}
+
+priv fn SenderPool.slot(mut p: SenderPool, id: i32) -> u64 {
+    for i in 0..p.slots.len() {
+        if p.slots[i].sender.dc_id == id { return i }
+    }
+    let index = p.slots.len()
+    p.slots.push_linear(DcSlot { sender: Sender.new(id, p.policy, p.init), endpoints: [],
+        phase: .Down { mtp: .None, retry_at_ns: 0, attempt: 0 } })
+    index
+}
+
+priv fn SenderPool.update_endpoints(mut p: SenderPool, endpoints: Vec<DcEndpoint>) {
+    let replaced: Vec<i32> = []
+    for ep in endpoints {
+        if ep.media_only || ep.dc_id <= 0 || ep.dc_id >= 10000 || ep.port == 0 || (ep.tcpo_only && !p.obfuscated) { continue }
+        if (try std.sys.SocketAddr.parse_ip(ep.ip, ep.port)).is_err() { continue }
+        let i = p.slot(ep.dc_id)
+        if !replaced.contains(ep.dc_id) {
+            p.slots[i].endpoints.clear()
+            replaced.push(ep.dc_id)
+        }
+        p.slots[i].endpoints.push(ep.clone())
+        p.save_soon()
+    }
+}
+
+priv fn SenderPool.snapshot(p: SenderPool) -> SessionSnapshot needs { LibCrypto } fails { CryptoError } {
+    let dcs = Vec.new_linear<StoredDc>()
+    errdefer dcs.drain_with { move d => StoredDc.close(move d) }
+    for d in p.slots {
+        match d.phase {
+            .Down { mtp: .Some(m), .. } | .Dialing { mtp: .Some(m), .. } | .Ready { mtp: m, .. } => {
+                dcs.push_linear(m.export_dc(d.sender.dc_id, d.endpoints)?)
+            }
+            _ => {}
+        }
+    }
+    SessionSnapshot { home_dc: p.home_dc, user_id: p.user_id, dcs: move dcs,
+        peers: p.peers.clone(), updates: p.state.clone() }
+}
+
+priv fn restore_pool(cfg: ClientConfig, move initial: SessionSnapshot) -> SenderPool
+    needs { LibCrypto, std.sys.Net, std.sys.Random } fails { CryptoError, SessionError, std.os.Errno } {
+    let SessionSnapshot { home_dc, user_id, dcs, peers, updates } = move initial
+    defer dcs.drain_with { move d => StoredDc.close(move d) }
+    let init = init_query(cfg) catch { _ => fail .InvalidBodyLength }
+    let p = SenderPool { home_dc: home_dc, user_id: user_id, peers: move peers, state: move updates,
+        slots: Vec.new_linear<DcSlot>(), flights: Vec.new_linear<AuthFlight>(), init: move init,
+        policy: RetryPolicy { flood_sleep_threshold_s: cfg.flood_sleep_threshold_s }, obfuscated: cfg.obfuscated }
+    errdefer close_pool(move p)
+    p.update_endpoints(cfg.dc_endpoints)
+    while dcs.try_remove(0) is .Some(record) {
+        let StoredDc { dc_id, endpoints, auth_key, salt, clock_offset_ns } = move record
+        let m = EncryptedMtp.new(AuthKey.from_secret(move auth_key)?, salt)?
+        m.clock_offset_ns = clock_offset_ns
+        p.update_endpoints(endpoints)
+        let i = p.slot(dc_id)
+        p.slots[i].put(.Down { mtp: .Some(move m), retry_at_ns: 0, attempt: 0 })
+    }
+    let home = p.slot(home_dc)
+    p.slots[home].active = !p.slots[home].endpoints.is_empty()
+    p.save_at = std.u64.MAX
+    move p
+}
+
+priv fn SenderPool.route(mut p: SenderPool, move j: Job) {
+    let id = match j.target {
+        .Home => p.home_dc
+        .Dc { id } | .Media { id } => id
+    }
+    if id <= 0 || id >= 10000 {
+        Job.cancel_with(move j, .Transport)
+        return
+    }
+    if j.body.len() < 4 || j.body.len() % 4 != 0 || j.body.len() > DEFAULT_MAX_PAYLOAD - 1080 {
+        Job.cancel_with(move j, .Protocol)
+        return
+    }
+    let i = p.slot(id)
+    // An inactive slot with queued jobs is waiting for the home config.
+    p.slots[i].active = id == p.home_dc || !p.slots[i].endpoints.is_empty()
+    p.slots[i].sender.enqueue(move j)
+}
+
+priv fn SenderPool.start_auth(mut p: SenderPool, dc: i32, step: AuthStep,
+    move reply: std.sync.Sink<Result<(), InvokeError>>) {
+    for i in 0..p.flights.len() {
+        if p.flights[i].dc_id == dc && (p.flights[i].step == .Logout) == (step == .Logout) {
+            p.flights[i].waiters.push_linear(move reply)
+            return
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let encoded = if step == .Logout { try blueblood.tl.AuthLogOut.encode(blueblood.tl.AuthLogOut {}, mut buf) }
+    else { try blueblood.tl.AuthExportAuthorization.encode(blueblood.tl.AuthExportAuthorization { dc_id: dc }, mut buf) }
+    if encoded.is_err() || dc <= 0 || dc >= 10000 {
+        answer(move reply, .Err(.Protocol))
+        return
+    }
+    let response = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    p.route(Job { target: .Home, replay: if step == .Logout { .Once } else { .Safe },
+        body: buf.into_vec(), reply: response.sink() })
+    let waiters = Vec.new_linear<std.sync.Sink<Result<(), InvokeError>>>()
+    waiters.push_linear(move reply)
+    p.flights.push_linear(AuthFlight { dc_id: dc, step: step, response: move response, waiters: move waiters })
+}
+
+priv fn auth_response(step: AuthStep, body: [u8]) -> Vec<u8> fails { TlError } {
+    let c = TlCursor.new()
+    let buf = std.bytes.Bytes.new()
+    match step {
+        .Export => {
+            let token = blueblood.tl.AuthExportAuthorization.decode_result(mut c, body)?
+            blueblood.tl.AuthImportAuthorization.encode(blueblood.tl.AuthImportAuthorization {
+                id: token.id, bytes: token.bytes,
+            }, mut buf)?
+        }
+        .Import => {
+            let auth = blueblood.tl.AuthImportAuthorization.decode_result(mut c, body)?
+            if !(auth is .AuthAuthorizationData(_)) { fail .UnexpectedEof }
+        }
+        .Logout => { let _ = blueblood.tl.AuthLogOut.decode_result(mut c, body)? }
+    }
+    c.expect_eof(body)?
+    buf.into_vec()
+}
+
+/// Whether a logout failed because the server had already ended the session.
+priv fn session_gone(err: InvokeError) -> bool {
+    match err {
+        .AuthRequired | .Rpc { error: .AuthKeyUnregistered } => true
+        .Rpc { error: .Other { code: 401, message } } => message != "SESSION_PASSWORD_NEEDED"
+        _ => false
+    }
+}
+
+priv fn SenderPool.complete_auth(mut p: SenderPool) needs { LibCrypto, std.sys.Net } {
+    let i: u64 = 0
+    while i < p.flights.len() {
+        let result = p.flights[i].response.try_recv()
+        if result is .Err(.Empty) {
+            i += 1
+            continue
+        }
+        let .Some(f) = p.flights.try_remove(i) else { break }
+        match move result {
+            .Err(_) => finish_auth(move f, .Err(.Closed))
+            .Ok(.Err(err)) if f.step == .Logout && session_gone(err) => {
+                p.clear()
+                finish_auth(move f, .Ok(()))
+            }
+            .Ok(.Err(err)) => finish_auth(move f, .Err(move err))
+            .Ok(.Ok(body)) => {
+                let .Ok(request) = try auth_response(f.step, body) else {
+                    finish_auth(move f, .Err(.Protocol))
+                    continue
+                }
+                if f.step == .Export {
+                    let response = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+                    p.route(Job { target: .Dc { id: f.dc_id }, replay: .Once, body: move request, reply: response.sink() })
+                    std.sync.Channel.release(std.mem.replace(mut f.response, move response))
+                    f.step = .Import
+                    p.flights.push_linear(move f)
+                } else {
+                    if f.step == .Logout { p.clear() }
+                    finish_auth(move f, .Ok(()))
+                }
+            }
+        }
+    }
+}
+
+priv fn SenderPool.command(mut p: SenderPool, move command: Command) -> bool needs { LibCrypto, std.sys.Net } {
+    match move command {
+        .Invoke { job } => p.route(move job)
+        .SetHome { dc_id, user_id, reply } => {
+            if dc_id <= 0 || dc_id >= 10000 { answer(move reply, .Err(.Transport)) }
+            else {
+                if p.user_id != 0 && p.user_id != user_id { p.switch_user(dc_id) }
+                p.home_dc = dc_id
+                p.user_id = user_id
+                p.save_now()
+                let i = p.slot(dc_id)
+                p.slots[i].active = true
+                answer(move reply, .Ok(()))
+            }
+        }
+        .UpdateEndpoints { endpoints } => {
+            p.update_endpoints(endpoints)
+            let i = p.slot(p.home_dc)
+            if !p.slots[i].endpoints.is_empty() { p.slots[i].active = true }
+        }
+        .SavePeers { items } => {
+            for item in items {
+                if (p.peers.find_index { peer => peer.key == item.key }) is .Some(i) {
+                    if !item.min || p.peers[i].min { p.peers[i] = item }
+                } else { p.peers.push(item) }
+            }
+            p.save_soon()
+        }
+        .SaveUpdateState { state } => {
+            p.state = .Some(move state)
+            p.save_soon()
+        }
+        .ExportAuth { dc_id, reply } => p.start_auth(dc_id, .Export, move reply)
+        .LogOut { reply } => p.start_auth(p.home_dc, .Logout, move reply)
+        .Shutdown => return false
+    }
+    true
+}
+
+priv fn deliver(mut s: Sender, updates: std.sync.Sink<UpdateNotice>) {
+    if s.lagged {
+        s.lagged = updates.try_send(.Lagged { dc_id: s.dc_id }) is .Err(.Full { .. })
+    }
+    let notices = std.mem.replace(mut s.notices, [])
+    for notice in move notices {
+        if s.lagged { break }
+        s.lagged = updates.try_send(move notice) is .Err(.Full { .. })
+    }
+}
+
+/// A standalone CancelToken has no WaitSource. Bound cancellation latency even
+/// on an idle connection. No timer wakes a busy writer just to retry a send.
+priv fn SenderPool.wait(mut p: SenderPool, mut io: std.sync.IoSlot, commands: std.sync.ChanSource<Command>,
+    mut ready: Vec<std.sync.WaitSource>) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.sync.wait_clock_ns().saturating_add(100_000_000)
+    let sources: Vec<std.sync.WaitSource> = [commands.source()]
+    let n = p.slots.len()
+    for k in 0..n {
+        let i = (k + p.cursor) % n
+        if p.slots[i].next_deadline_ns() is .Some(at) { deadline = std.num.min(deadline, at) }
+        let source = p.slots[i].watch(mut io)?
+        p.slots[i].source = source
+        if source is .Some(src) { sources.push(src) }
+    }
+    // turn polls all sockets even when the command queue is continuously ready.
+    if io.turn(mut ready)? == 0 {
+        let winner = std.sync.wait_any(mut io, sources, .Some(deadline)) catch {
+            std.tasks.Cancelled {} => return false
+            _ => ?
+        }
+        if winner is .Some(index) { ready.push(sources[index.to_u64()]) }
+    }
+    for d in p.slots {
+        if d.source is .Some(src) { let _ = io.remove(src)? }
+    }
+    true
+}
+
+priv fn SenderPool.drive(mut p: SenderPool, cfg: ClientConfig, updates: std.sync.Sink<UpdateNotice>,
+    ready: Vec<std.sync.WaitSource>) needs { LibCrypto, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let n = p.slots.len()
+    let now = std.sync.wait_clock_ns()
+    for k in 0..n {
+        let i = (k + p.cursor) % n
+        let signalled = p.slots[i].source is .Some(src) && ready.contains(src)
+        p.slots[i].source = .None
+        let result = try p.slots[i].step(cfg, now, signalled)
+        if result is .Err(e) {
+            let home = p.home_dc == p.slots[i].sender.dc_id
+            disconnect_slot(mut p.slots[i], now, home, e is .Status { code: -404 })
+        }
+        deliver(mut p.slots[i].sender, updates)
+        if p.slots[i].dirty {
+            p.slots[i].dirty = false
+            p.save_soon()
+        }
+        if p.slots[i].new_key {
+            p.slots[i].new_key = false
+            p.save_now()
+        }
+        let endpoints = std.mem.replace(mut p.slots[i].sender.endpoints, [])
+        if !endpoints.is_empty() { p.update_endpoints(endpoints) }
+    }
+    // Wait only through the initial home connection. Once its config is
+    // available (or the attempt failed), every unresolved caller gets an answer.
+    let home = p.slot(p.home_dc)
+    let waiting = p.slots[home].active && p.slots[home].attempt == 0 &&
+        !(p.slots[home].phase is .Ready { init_acked: true, .. })
+    for i in 0..p.slots.len() {
+        if p.slots[i].active || p.slots[i].sender.jobs.is_empty() { continue }
+        if !p.slots[i].endpoints.is_empty() { p.slots[i].active = true }
+        else if !waiting { p.slots[i].sender.cancel_all(.Transport) }
+    }
+    if n > 0 { p.cursor = (p.cursor + 1) % n }
+    p.complete_auth()
+}
+
+priv fn refuse_remaining(commands: std.sync.Receiver<Command>) {
+    let n = commands.len()
+    for _ in 0..n {
+        let .Ok(c) = commands.try_recv() else { break }
+        Command.cancel_with(move c, .Closed)
+    }
+}
+
+priv fn pool_loop(cfg: ClientConfig, move initial: SessionSnapshot, commands: std.sync.Receiver<Command>,
+    updates: std.sync.Sink<UpdateNotice>, cancel: std.tasks.CancelToken,
+    move snapshots: Option<std.sync.Sink<SessionSnapshot>>) -> SessionSnapshot
+    needs { LibCrypto, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, SessionError } {
+    defer { if move snapshots is .Some(sink) { std.sync.Sink.release(move sink) } }
+    defer refuse_remaining(commands)
+    let p = restore_pool(cfg, move initial)?
+    defer close_pool(move p)
+    let io = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move io) }
+    let inbox = io.chan(commands)
+    defer {
+        if io.remove_chan(move inbox) is .Some(cmd) { Command.cancel_with(move cmd, .Closed) }
+    }
+    let ready: Vec<std.sync.WaitSource> = []
+    let running = true
+    while running && !cancel.is_cancelled() {
+        if !p.wait(mut io, inbox, mut ready)? || cancel.is_cancelled() { break }
+        for _ in 0..32 {
+            match move io.chan_recv(inbox) {
+                .Ok(cmd) => running = p.command(move cmd)
+                .Err(.Closed) => running = false
+                .Err(.Empty) => break
+            }
+            if !running { break }
+        }
+        if !running { break }
+        p.drive(cfg, updates, ready)
+        let now = std.sync.wait_clock_ns()
+        if snapshots is .Some(sink) && now >= p.save_at {
+            p.save_at = std.u64.MAX
+            match move sink.try_send(p.snapshot()?) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) => SessionSnapshot.close(move item)
+                .Err(.Full { item }) => {
+                    SessionSnapshot.close(move item)
+                    p.save_at = now.saturating_add(SNAPSHOT_RETRY_NS)
+                }
+            }
+        }
+    }
+    p.snapshot()?
+}
+
+/// Drives every DC until `.Shutdown`, a closed queue or cancellation, then answers whoever is
+/// left. An optional bounded sink receives dirty snapshots: a new key, a home DC change and a
+/// logout at once, everything else batched. Its owner must consume or wipe every snapshot, and
+/// always persist the returned final one.
+pub fn run_pool_owned(cfg: ClientConfig, move initial: SessionSnapshot, move commands: std.sync.Channel<Command>,
+    updates: std.sync.Sink<UpdateNotice>, cancel: std.tasks.CancelToken,
+    move snapshots: Option<std.sync.Sink<SessionSnapshot>>) -> SessionSnapshot
+    needs { LibCrypto, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, SessionError } {
+    defer std.sync.Channel.close_drain(move commands) { move cmd => Command.cancel_with(move cmd, .Closed) }
+    let rx = commands.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move rx)
+    pool_loop(cfg, move initial, rx, updates, cancel, move snapshots)?
+}
+
+test "an exhausted home connection keeps rotating through its endpoints" {
+    provide { std.sys.Host, LibCrypto } {
+        let endpoints: Vec<DcEndpoint> = []
+        for port in [1u16, 2u16, 3u16] {
+            endpoints.push(DcEndpoint { dc_id: 2, ip: "127.0.0.1", port: port, is_v6: false, media_only: false, tcpo_only: false })
+        }
+        let d = DcSlot { sender: Sender.new(2, RetryPolicy { max_reconnect_attempts: 1 }, []), endpoints: move endpoints,
+            active: true, dial_index: std.u32.MAX - 2, phase: .Down { mtp: .None, retry_at_ns: 0, attempt: 0 } }
+        defer close_slot(move d)
+        let dialed: Vec<Option<std.sys.SocketAddr>> = []
+        for _ in 0..3 {
+            dialed.push(d.address())
+            disconnect_slot(mut d, 7, true, false)
+        }
+        assert d.attempt == 1 && d.active && d.dial_index == 0
+        assert dialed[0] != dialed[1] && dialed[1] != dialed[2] && dialed[0] != dialed[2]
+    }
+}
+
+priv fn pool_test_cfg() -> ClientConfig {
+    ClientConfig { api_id: 123, api_hash: "", system_version: "test", app_version: "1",
+        transport: .Full, obfuscated: false, dc_endpoints: [] }
+}
+
+priv fn pool_test_job(replies: std.sync.Channel<Result<Vec<u8>, InvokeError>>, replay: Replay, tag: u8) -> Job {
+    Job { reply: replies.sink(), target: .Home, replay: replay, body: [tag, 2, 3, 4] }
+}
+
+priv fn pool_test_empty_session() -> SessionSnapshot {
+    SessionSnapshot { home_dc: 2, user_id: 0, dcs: Vec.new_linear<StoredDc>(), peers: [], updates: .None }
+}
+
+priv fn pool_test_record(id: i32, port: u16) -> StoredDc {
+    StoredDc { dc_id: id, auth_key: std.crypto.Secret.new(Vec.filled<u8>(256, id.to_u8())),
+        endpoints: [DcEndpoint { dc_id: id, ip: "127.0.0.1", port: port,
+            is_v6: false, media_only: false, tcpo_only: false }], salt: 42, clock_offset_ns: 0 }
+}
+
+priv fn pool_test_exported_auth(id: i64, bytes: [u8]) -> Vec<u8> fails { TlError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(blueblood.tl.CID_AuthExportedAuthorization)
+    out.push_u64_le(id.to_u64())
+    write_tl_bytes(mut out, bytes)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "switching accounts drops foreign keys, their callers and authorizations in flight" {
+    provide { std.sys.Host, LibCrypto } {
+        // The new account signs in on the old home DC, then on another one.
+        for home in [2i32, 4i32] {
+            let initial = pool_test_empty_session()
+            initial.user_id = 1
+            for id in [2i32, 4i32, 5i32] { initial.dcs.push_linear(pool_test_record(id, 1)) }
+            let p = restore_pool(pool_test_cfg(), move initial)?
+            defer close_pool(move p)
+            let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+            defer std.sync.Channel.release(move replies)
+            let done = std.sync.Channel.new<Result<(), InvokeError>>(3)
+            defer std.sync.Channel.release(move done)
+            let job = pool_test_job(replies, .Safe, 1)
+            job.target = .Dc { id: 5 }
+            assert p.command(.Invoke { job: move job })
+            assert p.command(.ExportAuth { dc_id: 4, reply: done.sink() })
+            assert p.command(.LogOut { reply: done.sink() })
+            // The same account changes nothing.
+            assert p.command(.SetHome { dc_id: 2, user_id: 1, reply: done.sink() })
+            assert done.try_recv() == .Ok(.Ok(())) && p.flights.len() == 2
+
+            assert p.command(.SetHome { dc_id: home, user_id: 2, reply: done.sink() })
+            assert replies.try_recv() == .Ok(.Err(.AuthRequired))
+            // Only a logout of the surviving session is still pending.
+            assert p.flights.len() == (if home == 2 { 1u64 } else { 0u64 })
+            for _ in p.flights.len()..2 { assert done.try_recv() == .Ok(.Err(.AuthRequired)) }
+            assert done.try_recv() == .Ok(.Ok(()))
+            p.complete_auth()
+            for d in p.slots {
+                let kept = d.sender.dc_id == home
+                assert d.active == kept && (d.phase is .Down { mtp: .Some(_), .. }) == kept
+            }
+            let after = p.snapshot()?
+            defer SessionSnapshot.close(move after)
+            assert after.user_id == 2 && after.dcs.len() == 1 && after.dcs[0].dc_id == home
+        }
+    }
+}
+
+test "switching accounts never sends the old import on the DC both accounts share" {
+    provide { std.sys.Host, LibCrypto } {
+        // Still queued, packed but not written, already on the wire, timed out with its bytes
+        // still buffered, then on the wire behind an unrelated buffered frame.
+        for stage in 0..5 {
+            let initial = pool_test_empty_session()
+            initial.user_id = 1
+            for id in [2i32, 4i32] { initial.dcs.push_linear(pool_test_record(id, 1)) }
+            let p = restore_pool(pool_test_cfg(), move initial)?
+            defer close_pool(move p)
+            let home = p.slot(4)
+            let (a, b) = local_pair()?
+            defer std.sys.Net.close_quiet(move b)
+            let c = Connection.from_nonblocking(move a, .Full)?
+            let m = {
+                errdefer Connection.close(move c)
+                EncryptedMtp.new(AuthKey.from_bytes(Vec.filled<u8>(256, 4))?, 0)?
+            }
+            p.slots[home].active = true
+            p.slots[home].put(.Ready { conn: move c, mtp: move m, init_acked: true, init_req_id: .None })
+            p.slots[home].sender.reset_timers(std.sync.wait_clock_ns())
+
+            let done = std.sync.Channel.new<Result<(), InvokeError>>(2)
+            defer std.sync.Channel.release(move done)
+            assert p.command(.ExportAuth { dc_id: 4, reply: done.sink() })
+            let body = pool_test_exported_auth(1, [7, 7, 7])?
+            let old = p.slot(2)
+            if p.slots[old].sender.jobs.try_remove(0) is .Some(exported) {
+                let Pending { job, .. } = move exported
+                let Job { reply, .. } = move job
+                let _ = reply.try_send(.Ok(move body))
+                std.sync.Sink.release(move reply)
+            }
+            p.complete_auth()
+            let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+            defer std.sync.Channel.release(move replies)
+            let other = pool_test_job(replies, .Safe, 1)
+            other.target = .Dc { id: 4 }
+            assert p.command(.Invoke { job: move other })
+            assert p.slots[home].sender.jobs.len() == 2
+            // The first step packs both jobs, and the second writes them.
+            let steps = [0u64, 1u64, 2u64, 1u64, 2u64][stage]
+            for i in 0..steps { p.slots[home].step(pool_test_cfg(), std.sync.wait_clock_ns(), i > 0)? }
+            if stage == 3 { p.slots[home].sender.jobs[0].deadline_ns = 0 }
+            if stage == 4 { p.slots[home].sender.ping_at = 0 }
+            if stage >= 3 {
+                p.slots[home].step(pool_test_cfg(), std.sync.wait_clock_ns(), false)?
+                assert p.slots[home].sender.jobs.len() == (if stage == 3 { 1u64 } else { 2u64 })
+                assert p.slots[home].phase is .Ready { conn, .. } && conn.has_pending_write()
+            }
+
+            assert p.command(.SetHome { dc_id: 4, user_id: 2, reply: done.sink() })
+            assert done.try_recv() == .Ok(.Err(.AuthRequired)) && done.try_recv() == .Ok(.Ok(()))
+            // The unrelated request stays, and only an unwritten import costs the connection.
+            assert p.slots[home].sender.jobs.len() == 1 && p.slots[home].sender.jobs[0].job.body[0] == 1
+            assert (p.slots[home].phase is .Down { mtp: .Some(_), .. }) == (stage == 1 || stage == 3)
+            assert p.slots[home].auth_tx_end == 0
+            if p.slots[home].phase is .Ready { conn, mtp, .. } {
+                assert (conn.written > 0) == (stage != 0) && conn.has_pending_write() == (stage == 4)
+                // The unrelated request, plus the buffered ping.
+                assert mtp.state.flights.len() == [0u64, 1u64, 1u64, 1u64, 2u64][stage]
+            }
+        }
+    }
+}
+
+test "a logout the server refuses with 401 still clears the session" {
+    provide { std.sys.Host, LibCrypto } {
+        for message in ["SESSION_REVOKED", "SESSION_PASSWORD_NEEDED"] {
+            let initial = pool_test_empty_session()
+            initial.user_id = 1
+            initial.dcs.push_linear(pool_test_record(2, 1))
+            let p = restore_pool(pool_test_cfg(), move initial)?
+            defer close_pool(move p)
+            let done = std.sync.Channel.new<Result<(), InvokeError>>(1)
+            defer std.sync.Channel.release(move done)
+            assert p.command(.LogOut { reply: done.sink() })
+            let refusal = InvokeError.Rpc { error: RpcError.parse(401, message.clone()) }
+            p.slots[0].sender.cancel_all(refusal)
+            p.complete_auth()
+            let gone = message == "SESSION_REVOKED"
+            assert done.try_recv() == .Ok(if gone { .Ok(()) } else { .Err(refusal) })
+            assert (p.user_id == 0) == gone && (p.slots[0].phase is .Down { mtp: .None, .. }) == gone
+        }
+    }
+}

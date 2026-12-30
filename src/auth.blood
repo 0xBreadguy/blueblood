@@ -1,0 +1,1392 @@
+namespace blueblood
+
+// ============================================================================
+// MTProto 2.0 Authorization Key Exchange (sans-I/O)
+//
+//   AwaitResPq.start          -> req_pq_multi
+//   AwaitResPq.on_res_pq      -> req_DH_params        (RSA_PAD)
+//   AwaitDhParams.on_dh_params -> set_client_DH_params (2048-bit DH)
+//   AwaitDhGen.on_dh_gen      -> Complete (AuthKey, salt, time offset), or Retry with a new
+//                                set_client_DH_params and the AwaitDhGen for its answer
+//
+// Each state is consumed by its transition, so a step can't be skipped, repeated
+// or resumed after a failure: on any error the secrets are wiped, nothing is
+// appended to `out`, and the caller restarts from `start`.
+//
+// All hashing, AES and big-integer work goes through `LibCrypto` (AWS-LC).
+// ============================================================================
+
+priv const AUTH_CID_REQ_PQ_MULTI: u32 = 0xbe7e_8ef1u32
+priv const AUTH_CID_RES_PQ: u32 = 0x0516_2463u32
+priv const AUTH_CID_PQ_INNER_DATA_DC: u32 = 0xa9f5_5f95u32
+priv const AUTH_CID_REQ_DH_PARAMS: u32 = 0xd712_e4beu32
+priv const AUTH_CID_DH_PARAMS_FAIL: u32 = 0x79cb_045du32
+priv const AUTH_CID_DH_PARAMS_OK: u32 = 0xd0e8_075cu32
+priv const AUTH_CID_SERVER_DH_INNER: u32 = 0xb589_0dbau32
+priv const AUTH_CID_CLIENT_DH_INNER: u32 = 0x6643_b654u32
+priv const AUTH_CID_SET_CLIENT_DH_PARAMS: u32 = 0xf504_5f1fu32
+priv const AUTH_CID_DH_GEN_OK: u32 = 0x3bcb_f734u32
+priv const AUTH_CID_DH_GEN_RETRY: u32 = 0x46dc_1fb9u32
+priv const AUTH_CID_DH_GEN_FAIL: u32 = 0xa69d_ae02u32
+
+/// Bytes before the TL body of an unencrypted message (`auth_key_id = 0 || msg_id || length`).
+priv const PLAIN_HEADER_LEN: u64 = 20
+
+/// 2020-01-01T00:00:00Z. A server time before this can't be genuine.
+priv const MIN_SERVER_TIME: i32 = 1_577_836_800i32
+
+/// Redraw bound for events of probability <= 1/2 (RSA_PAD block >= n) or ~2^-63 (`g_b` out of range).
+priv const MAX_REDRAWS: u64 = 64
+
+/// Retries are for key-ID collisions, so a server that keeps asking is misbehaving.
+priv const MAX_DH_GEN_RETRIES: u32 = 5
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AuthError {
+    /// Not a well-formed unencrypted server message.
+    InvalidEnvelope,
+    /// Bare 4-byte transport error, such as `-404`.
+    ServerError { code: i32 },
+    Malformed { error: TlError },
+    NonceMismatch,
+    ServerNonceMismatch,
+    /// `pq` isn't a product of two distinct primes that fits 63 bits.
+    InvalidPq,
+    /// The server offered no RSA key we trust.
+    UnknownFingerprint,
+    InvalidRsaKey,
+    /// Authenticated `server_DH_params_fail`.
+    DhParamsFail,
+    /// `encrypted_answer` didn't decrypt to a payload matching its SHA-1.
+    InvalidAnswer,
+    Dh { error: DhError },
+    InvalidServerTime { server_time: i32 },
+    NewNonceHashMismatch,
+    /// The server answered every attempt with an authenticated `dh_gen_retry`.
+    DhGenRetry,
+    /// Authenticated `dh_gen_fail`.
+    DhGenFail,
+    Crypto { error: CryptoError },
+    /// The system random source failed.
+    Entropy,
+}
+
+// ----------------------------------------------------------------------------
+// Telegram RSA Public Keys
+// ----------------------------------------------------------------------------
+
+/// A trusted 2048-bit server RSA key, identified by its Telegram fingerprint.
+pub struct RsaPublicKey {
+    priv n: Vec<u8>
+    priv e: Vec<u8>
+    /// Low 64 bits of `SHA1(TL(n) || TL(e))`, as sent in `resPQ`.
+    pub fingerprint: u64
+}
+
+/// Builds a key from its big-endian modulus and exponent. `n` must be exactly 2048 bits.
+pub fn RsaPublicKey.new(n: [u8], e: [u8]) -> RsaPublicKey needs { LibCrypto } fails { AuthError } {
+    if n.len() != 256 || n[0] < 0x80u8 || (n[255] & 1u8) == 0u8 {
+        fail .InvalidRsaKey
+    }
+    // Odd, minimal and > 1
+    if e.is_empty() || e.len() > 8 || e[0] == 0u8 || (e[e.len() - 1] & 1u8) == 0u8 || (e.len() == 1 && e[0] == 1u8) {
+        fail .InvalidRsaKey
+    }
+    let tl = std.bytes.Bytes.with_capacity(272)
+    auth_write_bytes(mut tl, n)?
+    auth_write_bytes(mut tl, e)?
+    let h: [u8; 20] = [0u8; 20]
+    auth_sha1(tl.view_of(), mut h)?
+    RsaPublicKey { n: n.to_vec(), e: e.to_vec(), fingerprint: read_u64_le(h, 12) }
+}
+
+priv fn rsa_key_from_hex(n_hex: str) -> RsaPublicKey needs { LibCrypto } fails { AuthError } {
+    let n = std.enc.hex_decode_vec(n_hex) catch { _ => fail .InvalidRsaKey }
+    let e: [u8; 3] = [1u8, 0u8, 1u8]
+    RsaPublicKey.new(n, e)?
+}
+
+/// Telegram's production data center key (`0xd09d1d85de64fd85`).
+pub fn RsaPublicKey.telegram_production() -> RsaPublicKey needs { LibCrypto } fails { AuthError } {
+    rsa_key_from_hex("e8bb3305c0b52c6cf2afdf7637313489e63e05268e5badb601af417786472e5f93b85438968e20e6729a301c0afc121bf7151f834436f7fda680847a66bf64accec78ee21c0b316f0edafe2f41908da7bd1f4a5107638eeb67040ace472a14f90d9f7c2b7def99688ba3073adb5750bb02964902a359fe745d8170e36876d4fd8a5d41b2a76cbff9a13267eb9580b2d06d10357448d20d9da2191cb5d8c93982961cdfdeda629e37f1fb09a0722027696032fe61ed663db7a37f6f263d370f69db53a0dc0a1748bdaaff6209d5645485e6e001d1953255757e4b8e42813347b11da6ab500fd0ace7e6dfa3736199ccaf9397ed0745a427dcfa6cd67bcb1acff3")?
+}
+
+/// Telegram's test data center key (`0xb25898df208d2603`).
+pub fn RsaPublicKey.telegram_test() -> RsaPublicKey needs { LibCrypto } fails { AuthError } {
+    rsa_key_from_hex("c8c11d635691fac091dd9489aedced2932aa8a0bcefef05fa800892d9b52ed03200865c9e97211cb2ee6c7ae96d3fb0e15aeffd66019b44a08a240cfdd2868a85e1f54d6fa5deaa041f6941ddf302690d61dc476385c2fa655142353cb4e4b59f6e5b6584db76fe8b1370263246c010c93d011014113ebdf987d093f9d37c2be48352d69a1683f8f6e6c2167983c761e3ab169fde5daaa12123fa1beab621e4da5935e9c198f82f35eae583a99386d8110ea6bd1abb0f568759f62694419ea5f69847c43462abef858b4cb5edc84e7b9226cd7bd7e183aa974a712c079dde85b9dc063b8a5c08e8f859c0ee5dcd824c7807f20153361a7f63cfd2a433a1be7f5")?
+}
+
+/// The keys to trust for `dc_id` as passed to `AwaitResPq.start`: Telegram's test key for test
+/// servers (`+-10000` and beyond), its production key otherwise. Never both, so a production
+/// exchange can't be answered with the test key.
+pub fn RsaPublicKey.for_dc(dc_id: i32) -> Vec<RsaPublicKey> needs { LibCrypto } fails { AuthError } {
+    if dc_id >= 10_000i32 || dc_id <= -10_000i32 {
+        [RsaPublicKey.telegram_test()?]
+    } else {
+        [RsaPublicKey.telegram_production()?]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Unencrypted Envelope
+// ----------------------------------------------------------------------------
+
+/// Appends `auth_key_id = 0 || msg_id || length || body`.
+pub fn pack_unencrypted(mut out: std.bytes.Bytes, msg_id: u64, body: [u8]) {
+    out.reserve(PLAIN_HEADER_LEN + body.len())
+    out.push_u64_le(0u64)
+    out.push_u64_le(msg_id)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+/// Validates an unencrypted server message and returns the span of its TL body.
+pub fn open_unencrypted(packet: [u8]) -> WireSpan fails { AuthError } {
+    if packet.len() == 4 {
+        fail .ServerError { code: read_i32_le(packet, 0) }
+    }
+    if packet.len() < PLAIN_HEADER_LEN + 4 || read_u64_le(packet, 0) != 0u64 {
+        fail .InvalidEnvelope
+    }
+    // Server message IDs are odd
+    if (read_u64_le(packet, 8) & 1u64) == 0u64 {
+        fail .InvalidEnvelope
+    }
+    let blen = read_u32_le(packet, 16).to_u64()
+    if blen % 4 != 0 || blen != packet.len() - PLAIN_HEADER_LEN {
+        fail .InvalidEnvelope
+    }
+    WireSpan { start: PLAIN_HEADER_LEN, end: packet.len() }
+}
+
+// ----------------------------------------------------------------------------
+// Shared Helpers
+// ----------------------------------------------------------------------------
+
+priv fn auth_random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    let v = std.sys.Random.bytes(n) catch { _ => fail .Entropy }
+    if v.len() != n {
+        fail .Entropy
+    }
+    v
+}
+
+priv fn auth_sha1(data: [u8], mut out: [u8]) needs { LibCrypto } fails { AuthError } {
+    sha1_into(data, mut out) catch { e => fail .Crypto { error: e } }
+}
+
+priv fn auth_sha256(data: [u8], mut out: [u8]) needs { LibCrypto } fails { AuthError } {
+    sha256_into(data, mut out) catch { e => fail .Crypto { error: e } }
+}
+
+priv fn auth_write_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { AuthError } {
+    write_tl_bytes(mut out, data) catch { e => fail .Malformed { error: e } }
+}
+
+/// Minimal big-endian bytes; Telegram rejects leading zeros in `p` and `q`.
+priv fn auth_write_uint(mut out: std.bytes.Bytes, v: u64) fails { AuthError } {
+    let be = std.bytes.Bytes.with_capacity(8)
+    be.push_u64_be(v)
+    auth_write_bytes(mut out, be.view_range(v.leading_zeros() / 8, 8))?
+}
+
+priv fn auth_check_nonces(
+    got_nonce: [u8; 16],
+    got_server_nonce: [u8; 16],
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+) fails { AuthError } {
+    if !std.crypto.ct_eq(got_nonce, nonce) {
+        fail .NonceMismatch
+    }
+    if !std.crypto.ct_eq(got_server_nonce, server_nonce) {
+        fail .ServerNonceMismatch
+    }
+}
+
+/// Verifies the 128 low bits of `SHA1(new_nonce || suffix)`, which prove the peer knows `new_nonce`.
+priv fn auth_check_new_nonce_hash(new_nonce: [u8], suffix: [u8], got: [u8; 16]) needs { LibCrypto } fails { AuthError } {
+    let pre = std.bytes.Bytes.with_capacity(48)
+    defer pre.zeroize()
+    pre.push_bytes(new_nonce)
+    pre.push_bytes(suffix)
+    let h: [u8; 20] = [0u8; 20]
+    auth_sha1(pre.view_of(), mut h)?
+    if !std.crypto.ct_eq(got, h[4..20]) {
+        fail .NewNonceHashMismatch
+    }
+}
+
+/// Derives `tmp_aes_key (32) || tmp_aes_iv (32)`, which Telegram defines as the contiguous string
+/// `SHA1(nn || sn) || SHA1(sn || nn) || SHA1(nn || nn) || nn[0..4]`. The caller must zeroize it.
+priv fn auth_tmp_aes(server_nonce: [u8; 16], new_nonce: [u8]) -> std.bytes.Bytes needs { LibCrypto } fails { AuthError } {
+    let kv = std.bytes.Bytes.zeroed(64)
+    errdefer kv.zeroize()
+    let pre = std.bytes.Bytes.with_capacity(80)
+    defer pre.zeroize()
+    // `nn || sn` and `sn || nn` overlap inside `nn || sn || nn`
+    pre.push_bytes(new_nonce)
+    pre.push_bytes(server_nonce)
+    pre.push_bytes(new_nonce)
+    auth_sha1(pre.view_range(0, 48), mut kv.slice_mut(0, 20))?
+    auth_sha1(pre.view_range(32, 80), mut kv.slice_mut(20, 40))?
+    pre.zeroize()
+    pre.push_bytes(new_nonce)
+    pre.push_bytes(new_nonce)
+    auth_sha1(pre.view_of(), mut kv.slice_mut(40, 60))?
+    kv.copy_from_slice(60, new_nonce, 0, 4)
+    kv
+}
+
+/// Telegram's `RSA_PAD`: a randomized, hashed, AES-wrapped 256-byte block under raw RSA.
+priv fn auth_rsa_pad(key: RsaPublicKey, data: [u8]) -> Vec<u8> needs { LibCrypto, std.sys.Random } fails { AuthError } {
+    if data.len() > 144 {
+        fail .Crypto { error: .InvalidLength }
+    }
+    let padded = std.bytes.Bytes.with_capacity(192)
+    defer padded.zeroize()
+    padded.push_bytes(data)
+    padded.push_bytes(auth_random(192 - data.len())?)
+
+    let zero_iv: [u8; 32] = [0u8; 32]
+    for _ in 0..MAX_REDRAWS {
+        let temp_key = std.bytes.Bytes.from_vec(auth_random(32)?)
+        defer temp_key.zeroize()
+        let pre = std.bytes.Bytes.with_capacity(224)
+        defer pre.zeroize()
+        pre.push_bytes(temp_key.view_of())
+        pre.push_bytes(padded.view_of())
+
+        // temp_key (32) || reverse(padded) (192) || SHA256(temp_key || padded) (32)
+        let block = std.bytes.Bytes.with_capacity(256)
+        defer block.zeroize()
+        block.push_bytes(temp_key.view_of())
+        for i in 0..192 {
+            block.push_byte(padded.byte(191 - i))
+        }
+        block.resize(256, 0u8)
+        auth_sha256(pre.view_of(), mut block.slice_mut(224, 256))?
+        ige_encrypt(temp_key.view_of(), zero_iv, mut block.slice_mut(32, 256)) catch { e => fail .Crypto { error: e } }
+
+        // Mask temp_key with SHA256(aes_encrypted)
+        let mask: [u8; 32] = [0u8; 32]
+        auth_sha256(block.view_range(32, 256), mut mask)?
+        for i in 0..32 {
+            block.set(i, block.byte(i) ^ mask[i])
+        }
+        if std.bytes.cmp(block.view_of(), key.n) is .Less {
+            let out = Vec.filled<u8>(256, 0u8)
+            mod_exp(block.view_of(), key.e, key.n, mut out) catch { e => fail .Crypto { error: e } }
+            return out
+        }
+    }
+    fail .Entropy
+}
+
+// ----------------------------------------------------------------------------
+// Server Message Parsers
+// ----------------------------------------------------------------------------
+
+priv struct AuthResPq {
+    nonce: [u8; 16]
+    server_nonce: [u8; 16]
+    pq: WireSpan
+    fingerprints: Vec<u64>
+}
+
+priv fn auth_parse_res_pq(body: [u8]) -> AuthResPq fails { TlError } {
+    let c = TlCursor.new()
+    let cid = c.read_u32(body)?
+    if cid != AUTH_CID_RES_PQ {
+        fail .UnexpectedConstructor { id: cid }
+    }
+    let nonce = c.read_int128(body)?
+    let server_nonce = c.read_int128(body)?
+    let pq = c.read_bytes_span(body)?
+    let (count, cap) = c.begin_vec(body, true, 8)?
+    let fingerprints = Vec.with_capacity<u64>(cap)
+    for _ in 0..count {
+        fingerprints.push(c.read_u64(body)?)
+    }
+    c.expect_eof(body)?
+    AuthResPq { nonce: nonce, server_nonce: server_nonce, pq: pq, fingerprints: move fingerprints }
+}
+
+/// `server_DH_params_{ok,fail}` and `dh_gen_{ok,retry,fail}` share this prefix.
+@derive(Copy)
+priv struct AuthReply {
+    cid: u32
+    nonce: [u8; 16]
+    server_nonce: [u8; 16]
+    /// `encrypted_answer` for `server_DH_params_ok`; the 16-byte new-nonce hash otherwise.
+    tail: WireSpan
+}
+
+priv fn auth_parse_reply(body: [u8]) -> AuthReply fails { TlError } {
+    let c = TlCursor.new()
+    let cid = c.read_u32(body)?
+    let nonce = c.read_int128(body)?
+    let server_nonce = c.read_int128(body)?
+    let tail = if cid == AUTH_CID_DH_PARAMS_OK {
+        c.read_bytes_span(body)?
+    } else {
+        let start = c.pos()
+        let _ = c.read_int128(body)?
+        WireSpan { start: start, end: start + 16 }
+    }
+    c.expect_eof(body)?
+    AuthReply { cid: cid, nonce: nonce, server_nonce: server_nonce, tail: tail }
+}
+
+priv struct AuthDhInner {
+    nonce: [u8; 16]
+    server_nonce: [u8; 16]
+    g: u32
+    prime: WireSpan
+    g_a: WireSpan
+    server_time: i32
+    len: u64
+}
+
+/// Parses `server_DH_inner_data` from the front of `body`, which also holds 0..=15 padding bytes.
+priv fn auth_parse_dh_inner(body: [u8]) -> AuthDhInner fails { TlError } {
+    let c = TlCursor.new()
+    let cid = c.read_u32(body)?
+    if cid != AUTH_CID_SERVER_DH_INNER {
+        fail .UnexpectedConstructor { id: cid }
+    }
+    let nonce = c.read_int128(body)?
+    let server_nonce = c.read_int128(body)?
+    let g = c.read_u32(body)?
+    let prime = c.read_bytes_span(body)?
+    let g_a = c.read_bytes_span(body)?
+    let server_time = c.read_i32(body)?
+    AuthDhInner {
+        nonce: nonce,
+        server_nonce: server_nonce,
+        g: g,
+        prime: prime,
+        g_a: g_a,
+        server_time: server_time,
+        len: c.pos(),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Step 1: req_pq_multi -> resPQ
+// ----------------------------------------------------------------------------
+
+/// Waiting for `resPQ`. Holds no secrets yet.
+pub struct AwaitResPq {
+    priv nonce: [u8; 16]
+    priv dc_id: i32
+    priv keys: Vec<RsaPublicKey>
+    priv last_msg_id: u64
+}
+
+/// Appends an enveloped `req_pq_multi` to `out`. `dc_id` is the target data center as Telegram
+/// encodes it (`+10000` for test servers, negative for media-only), and `keys` are the only server
+/// keys this exchange will trust, normally `RsaPublicKey.for_dc(dc_id)`.
+pub fn AwaitResPq.start(
+    dc_id: i32,
+    move keys: Vec<RsaPublicKey>,
+    mut out: std.bytes.Bytes,
+) -> AwaitResPq needs { std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let rnd = auth_random(16)?
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        nonce[i] = rnd[i]
+    }
+    let body = std.bytes.Bytes.with_capacity(20)
+    body.push_u32_le(AUTH_CID_REQ_PQ_MULTI)
+    body.push_bytes(nonce)
+    let msg_id = next_client_msg_id(0u64)
+    pack_unencrypted(mut out, msg_id, body.view_of())
+    AwaitResPq { nonce: nonce, dc_id: dc_id, keys: move keys, last_msg_id: msg_id }
+}
+
+/// Handles `resPQ`: factorizes `pq`, picks the first offered key we trust, and appends an enveloped
+/// `req_DH_params` to `out`.
+pub fn AwaitResPq.on_res_pq(
+    move s: AwaitResPq,
+    packet: [u8],
+    mut out: std.bytes.Bytes,
+) -> AwaitDhParams needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let sp = open_unencrypted(packet)?
+    let body = packet[sp.start..sp.end]
+    let res = auth_parse_res_pq(body) catch { e => fail .Malformed { error: e } }
+    if !std.crypto.ct_eq(res.nonce, s.nonce) {
+        fail .NonceMismatch
+    }
+
+    let pq_bytes = body[res.pq.start..res.pq.end]
+    if pq_bytes.is_empty() || pq_bytes.len() > 8 {
+        fail .InvalidPq
+    }
+    let pq: u64 = 0
+    for b in pq_bytes {
+        pq = (pq << 8) | b.to_u64()
+    }
+    let .Some((p, q)) = factorize(pq) else {
+        fail .InvalidPq
+    }
+    if p == q {
+        fail .InvalidPq
+    }
+
+    let key_at = auth_match_key(res.fingerprints, s.keys)?
+    let fingerprint = s.keys[key_at].fingerprint
+
+    let new_nonce = std.crypto.Secret.new<Vec<u8>>(auth_random(32)?)
+    errdefer std.crypto.Secret.wipe(move new_nonce)
+
+    let inner = std.bytes.Bytes.with_capacity(144)
+    defer inner.zeroize()
+    inner.push_u32_le(AUTH_CID_PQ_INNER_DATA_DC)
+    auth_write_bytes(mut inner, pq_bytes)?
+    auth_write_uint(mut inner, p)?
+    auth_write_uint(mut inner, q)?
+    inner.push_bytes(s.nonce)
+    inner.push_bytes(res.server_nonce)
+    inner.push_bytes(new_nonce.expose_bytes())
+    inner.push_u32_le(s.dc_id.to_u32())
+    let encrypted = auth_rsa_pad(s.keys[key_at], inner.view_of())?
+
+    let req = std.bytes.Bytes.with_capacity(320)
+    req.push_u32_le(AUTH_CID_REQ_DH_PARAMS)
+    req.push_bytes(s.nonce)
+    req.push_bytes(res.server_nonce)
+    auth_write_uint(mut req, p)?
+    auth_write_uint(mut req, q)?
+    req.push_u64_le(fingerprint)
+    auth_write_bytes(mut req, encrypted)?
+
+    let msg_id = next_client_msg_id(s.last_msg_id)
+    pack_unencrypted(mut out, msg_id, req.view_of())
+    AwaitDhParams {
+        nonce: s.nonce,
+        server_nonce: res.server_nonce,
+        new_nonce: move new_nonce,
+        last_msg_id: msg_id,
+    }
+}
+
+/// Index into `keys` of the first server-offered fingerprint we trust.
+priv fn auth_match_key(offered: Vec<u64>, keys: [RsaPublicKey]) -> u64 fails { AuthError } {
+    for fp in offered {
+        for i in 0..keys.len() {
+            if keys[i].fingerprint == fp {
+                return i
+            }
+        }
+    }
+    fail .UnknownFingerprint
+}
+
+// ----------------------------------------------------------------------------
+// Step 2: req_DH_params -> server_DH_params
+// ----------------------------------------------------------------------------
+
+/// Waiting for `server_DH_params_ok`. Must reach `on_dh_params` or `close`.
+pub linear struct AwaitDhParams {
+    priv nonce: [u8; 16]
+    priv server_nonce: [u8; 16]
+    priv new_nonce: std.crypto.Secret<Vec<u8>>
+    priv last_msg_id: u64
+}
+
+/// Abandons the exchange, wiping `new_nonce`.
+pub fn AwaitDhParams.close(move s: AwaitDhParams) {
+    let AwaitDhParams { nonce: _, server_nonce: _, new_nonce, last_msg_id: _ } = move s
+    std.crypto.Secret.wipe(move new_nonce)
+}
+
+/// Draws `b`, writes `g_b = g^b mod p` into `g_b`, and returns `g_a^b mod p` as an `AuthKey`.
+/// `prime`, `g` and `g_a` must already have passed `validate_dh`. `b` is wiped before returning.
+priv fn auth_dh_agree(prime: [u8], g: u32, g_a: [u8], mut g_b: [u8]) -> AuthKey needs { LibCrypto, std.sys.Random } fails { AuthError } {
+    let g_be: [u8; 1] = [g.to_u8()]
+    for _ in 0..MAX_REDRAWS {
+        let b = std.bytes.Bytes.from_vec(auth_random(256)?)
+        defer b.zeroize()
+        mod_exp(g_be, b.view_of(), prime, mut g_b) catch { e => fail .Crypto { error: e } }
+        let in_range = try validate_dh_public(prime, g_b)
+        if in_range is .Err(e) {
+            if e == DhError.PublicValueOutOfRange {
+                continue
+            }
+            fail .Dh { error: e }
+        }
+        let shared = Vec.filled<u8>(256, 0u8)
+        mod_exp(g_a, b.view_of(), prime, mut shared) catch { e => fail .Crypto { error: e } }
+        return AuthKey.from_secret(std.crypto.Secret.new<Vec<u8>>(move shared)) catch { e => fail .Crypto { error: e } }
+    }
+    fail .Entropy
+}
+
+/// Handles `server_DH_params_ok`: authenticates and validates the server's DH parameters, derives
+/// the authorization key, and appends an enveloped `set_client_DH_params` to `out`.
+pub fn AwaitDhParams.on_dh_params(
+    move s: AwaitDhParams,
+    packet: [u8],
+    mut out: std.bytes.Bytes,
+) -> AwaitDhGen needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    errdefer AwaitDhParams.close(move s)
+    let sp = open_unencrypted(packet)?
+    let body = packet[sp.start..sp.end]
+    let reply = auth_parse_reply(body) catch { e => fail .Malformed { error: e } }
+    if reply.cid != AUTH_CID_DH_PARAMS_OK && reply.cid != AUTH_CID_DH_PARAMS_FAIL {
+        fail .Malformed { error: .UnexpectedConstructor { id: reply.cid } }
+    }
+    auth_check_nonces(reply.nonce, reply.server_nonce, s.nonce, s.server_nonce)?
+    if reply.cid == AUTH_CID_DH_PARAMS_FAIL {
+        auth_check_new_nonce_hash(s.new_nonce.expose_bytes(), [], auth_hash_at(body, reply.tail.start))?
+        fail .DhParamsFail
+    }
+
+    let kv = auth_tmp_aes(s.server_nonce, s.new_nonce.expose_bytes())?
+    defer kv.zeroize()
+
+    // SHA1(inner) (20) || inner || padding (0..=15)
+    let clen = reply.tail.len()
+    if clen < 32 || clen % 16 != 0 {
+        fail .InvalidAnswer
+    }
+    let answer = std.bytes.Bytes.with_capacity(clen)
+    defer answer.zeroize()
+    answer.push_bytes(body[reply.tail.start..reply.tail.end])
+    ige_decrypt(kv.view_range(0, 32), kv.view_range(32, 64), mut answer.slice_mut(0, clen)) catch { e => fail .Crypto { error: e } }
+
+    let plain = answer.view_range(20, clen)
+    let inner = auth_parse_dh_inner(plain) catch { _ => fail .InvalidAnswer }
+    let want: [u8; 20] = [0u8; 20]
+    auth_sha1(plain[0..inner.len], mut want)?
+    if !std.crypto.ct_eq(answer.view_range(0, 20), want) || plain.len() - inner.len > 15 {
+        fail .InvalidAnswer
+    }
+    auth_check_nonces(inner.nonce, inner.server_nonce, s.nonce, s.server_nonce)?
+
+    let prime = plain[inner.prime.start..inner.prime.end]
+    let g_a = plain[inner.g_a.start..inner.g_a.end]
+    validate_dh(prime, inner.g, g_a) catch { e => fail .Dh { error: e } }
+
+    if inner.server_time < MIN_SERVER_TIME {
+        fail .InvalidServerTime { server_time: inner.server_time }
+    }
+    let local_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let time_offset_s = inner.server_time.to_i64() - local_s
+
+    let dh = AuthDhGroup { prime: prime.to_vec(), g: inner.g, g_a: g_a.to_vec() }
+    let msg_id = next_client_msg_id(s.last_msg_id)
+    let auth_key = auth_push_client_dh(s.nonce, s.server_nonce, kv.view_of(), dh, 0i64, msg_id, mut out)?
+    let AwaitDhParams { nonce, server_nonce, new_nonce, last_msg_id: _ } = move s
+    AwaitDhGen {
+        nonce: nonce,
+        server_nonce: server_nonce,
+        new_nonce: move new_nonce,
+        auth_key: move auth_key,
+        time_offset_s: time_offset_s,
+        dh: move dh,
+        last_msg_id: msg_id,
+        retries: 0u32,
+    }
+}
+
+/// The server's DH parameters, already checked by `validate_dh`. A retry reuses them with a new `b`.
+priv struct AuthDhGroup {
+    prime: Vec<u8>
+    g: u32
+    g_a: Vec<u8>
+}
+
+/// Draws a fresh `b`, appends the matching enveloped `set_client_DH_params` to `out`, and returns
+/// the key it leads to. `kv` comes from `auth_tmp_aes`. `retry_id` is 0 on the first attempt, then
+/// the `aux_hash` of the key being replaced.
+priv fn auth_push_client_dh(
+    nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    kv: [u8],
+    dh: AuthDhGroup,
+    retry_id: i64,
+    msg_id: u64,
+    mut out: std.bytes.Bytes,
+) -> AuthKey needs { LibCrypto, std.sys.Random } fails { AuthError } {
+    let g_b: [u8; 256] = [0u8; 256]
+    let auth_key = auth_dh_agree(dh.prime, dh.g, dh.g_a, mut g_b)?
+    errdefer AuthKey.close(move auth_key)
+
+    let client_inner = std.bytes.Bytes.with_capacity(304)
+    client_inner.push_u32_le(AUTH_CID_CLIENT_DH_INNER)
+    client_inner.push_bytes(nonce)
+    client_inner.push_bytes(server_nonce)
+    client_inner.push_u64_le(retry_id.to_u64())
+    auth_write_bytes(mut client_inner, g_b)?
+
+    // SHA1(inner) || inner || random padding to 16 bytes
+    let sealed = std.bytes.Bytes.zeroed(20)
+    auth_sha1(client_inner.view_of(), mut sealed.slice_mut(0, 20))?
+    sealed.push_bytes(client_inner.view_of())
+    sealed.push_bytes(auth_random((16 - sealed.len() % 16) % 16)?)
+    let sealed_len = sealed.len()
+    ige_encrypt(kv[0..32], kv[32..64], mut sealed.slice_mut(0, sealed_len)) catch { e => fail .Crypto { error: e } }
+
+    let req = std.bytes.Bytes.with_capacity(384)
+    req.push_u32_le(AUTH_CID_SET_CLIENT_DH_PARAMS)
+    req.push_bytes(nonce)
+    req.push_bytes(server_nonce)
+    auth_write_bytes(mut req, sealed.view_of())?
+
+    pack_unencrypted(mut out, msg_id, req.view_of())
+    auth_key
+}
+
+priv fn auth_hash_at(body: [u8], at: u64) -> [u8; 16] {
+    let h: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        h[i] = body[at + i]
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// Step 3: set_client_DH_params -> dh_gen_ok | dh_gen_retry
+// ----------------------------------------------------------------------------
+
+/// Waiting for `dh_gen_ok` or `dh_gen_retry`. Must reach `on_dh_gen` or `close`.
+pub linear struct AwaitDhGen {
+    priv nonce: [u8; 16]
+    priv server_nonce: [u8; 16]
+    priv new_nonce: std.crypto.Secret<Vec<u8>>
+    priv auth_key: AuthKey
+    priv time_offset_s: i64
+    priv dh: AuthDhGroup
+    priv last_msg_id: u64
+    priv retries: u32
+}
+
+/// What an authenticated `dh_gen_*` answer led to.
+pub linear enum DhGenOutcome {
+    /// The server holds the same key. `time_offset_s` is server time minus local time.
+    Complete { auth_key: AuthKey, salt: i64, time_offset_s: i64 },
+    /// The server wants another `g_b`. Send `packet`, then feed the answer to `next`.
+    Retry { next: AwaitDhGen, packet: Vec<u8> },
+}
+
+/// Abandons the exchange, wiping `new_nonce` and the unconfirmed key.
+pub fn AwaitDhGen.close(move s: AwaitDhGen) needs { LibCrypto } {
+    let AwaitDhGen { new_nonce, auth_key, .. } = move s
+    std.crypto.Secret.wipe(move new_nonce)
+    AuthKey.close(move auth_key)
+}
+
+/// Handles `dh_gen_ok` and `dh_gen_retry`. Fails with `DhGenRetry` once the server has asked for
+/// more than `MAX_DH_GEN_RETRIES` new keys.
+pub fn AwaitDhGen.on_dh_gen(move s: AwaitDhGen, packet: [u8]) -> DhGenOutcome
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    errdefer AwaitDhGen.close(move s)
+    let sp = open_unencrypted(packet)?
+    let body = packet[sp.start..sp.end]
+    let reply = auth_parse_reply(body) catch { e => fail .Malformed { error: e } }
+    let number: u8 = match reply.cid {
+        AUTH_CID_DH_GEN_OK => 1u8
+        AUTH_CID_DH_GEN_RETRY => 2u8
+        AUTH_CID_DH_GEN_FAIL => 3u8
+        _ => fail .Malformed { error: .UnexpectedConstructor { id: reply.cid } }
+    }
+    auth_check_nonces(reply.nonce, reply.server_nonce, s.nonce, s.server_nonce)?
+
+    let suffix: [u8; 9] = [0u8; 9]
+    suffix[0] = number
+    for i in 0..8 {
+        suffix[1 + i] = s.auth_key.aux_hash[i]
+    }
+    auth_check_new_nonce_hash(s.new_nonce.expose_bytes(), suffix, auth_hash_at(body, reply.tail.start))?
+    if number == 3 {
+        fail .DhGenFail
+    }
+    if number == 1 {
+        let salt = read_i64_le(s.new_nonce.expose_bytes(), 0) ^ read_i64_le(s.server_nonce, 0)
+        let AwaitDhGen { new_nonce, auth_key, time_offset_s, .. } = move s
+        std.crypto.Secret.wipe(move new_nonce)
+        return .Complete { auth_key: move auth_key, salt: salt, time_offset_s: time_offset_s }
+    }
+
+    if s.retries >= MAX_DH_GEN_RETRIES {
+        fail .DhGenRetry
+    }
+    let retry_id = read_i64_le(s.auth_key.aux_hash, 0)
+    let kv = auth_tmp_aes(s.server_nonce, s.new_nonce.expose_bytes())?
+    defer kv.zeroize()
+    let msg_id = next_client_msg_id(s.last_msg_id)
+    let out = std.bytes.Bytes.with_capacity(420)
+    let next_key = auth_push_client_dh(s.nonce, s.server_nonce, kv.view_of(), s.dh, retry_id, msg_id, mut out)?
+    let AwaitDhGen { nonce, server_nonce, new_nonce, auth_key, time_offset_s, dh, last_msg_id: _, retries } = move s
+    AuthKey.close(move auth_key)
+    .Retry {
+        next: AwaitDhGen {
+            nonce: nonce,
+            server_nonce: server_nonce,
+            new_nonce: move new_nonce,
+            auth_key: move next_key,
+            time_offset_s: time_offset_s,
+            dh: move dh,
+            last_msg_id: msg_id,
+            retries: retries + 1,
+        },
+        packet: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Whether `packet` claims to be `dh_gen_retry`. Only `on_dh_gen` authenticates it.
+priv fn auth_is_dh_gen_retry(packet: [u8]) -> bool {
+    match try open_unencrypted(packet) {
+        .Ok(sp) => read_u32_le(packet, sp.start) == AUTH_CID_DH_GEN_RETRY
+        .Err(_) => false
+    }
+}
+
+// ============================================================================
+// Tests: recorded transcript replay, mock DC handshake, and fault injection.
+// Everything runs offline. The RSA private key below was generated for this file
+// and protects nothing.
+// ============================================================================
+
+const TEST_DH_PRIME: str = "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b"
+const TEST_RFC3526_PRIME: str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aacaa68ffffffffffffffff"
+/// Prime, and 3 is a residue, but `(p - 1) / 2` is composite.
+const TEST_UNSAFE_PRIME: str = "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fd477"
+/// Composite with Jacobi symbol (3/p) = 1, but `(p - 1) / 2` is prime.
+const TEST_COMPOSITE: str = "c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c3720fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f642477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92feb1b"
+const TEST_RSA_N: str = "bd5b87606a1e2236118712e3d3048cce8f8347535eff3f1a97aab3ead41fae2e303501b4f79d8799cec02dbde9738b5f6b77c41aa3ebe5e85e7f0b68d036b495fec5d71e3991118593638172b7b495d1a9cda1c1ad2a036c37a3695b21b2fc563f30665532ed31ef9cf01ebad8caf0af86f76bcb455384d9f205491373d53339d552e78d6adf225fcd5854704d0873848aa11b8506ac1fe3baa2fb369c438e4e01005a8063390d24c70c9155c8bfac1a1fdaf3cd98a5a47d305ff01059a368d7a17f91f4109f355d25567900438479404de81092d7e0b9c951b3c7456c4be8c1006c4fe7efb2c01c222a6ccee32739bbc4481709bea27459cfa6efe68aa6131f"
+const TEST_RSA_D: str = "50a29d6f8d40efc89e862aa121c71a3f0c161755856aa470aa8d62b869446463fedb53b2c08f30a36acba3aeefaee876e5c8c695a1a05ef328ea68ed655d26618970ae3e8cbd1dfd07daa3d13a31886b142820eddcd3bb4966180c51667455c8547843db9c282dcf9fc11114f824d381abb3c90f72a2323cad375afb11a4847f2af9ad7004d5073ea2ba2234cef99dcb32aaf444c59f6fb1f3664dfc90b4e8c039954d96123bb1f20c9a941392c100cb51f4cbe05bb27fab9459e9a3e2b771fa31063c2cfc99565e9bcd27dbb4e61591ceeceeaf36c89ab1aceacd1ceaaef9bc2c507df8fc1a1f39e8c06d47ae0714a3d5a3ec2cf7e0774052625359b6ab8001"
+
+/// Hands out `script` in order, one draw after another.
+priv layer AuthScriptedRandom(move script: Vec<u8>): std.sys.Random {
+    let pos: Atomic<u64> = Atomic.new(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let at = pos.fetch_add(n, .Relaxed)
+        script.view_of()[at..at + n].to_vec()
+    }
+}
+
+/// A wall clock stopped at 2023-08-30T23:05:40Z, when the recorded handshake ran.
+priv layer AuthStoppedClock: std.sys.Clock {
+    fn now() -> u64 {
+        0
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_693_436_740_000_000_000 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn auth_test_hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) catch { _ => { assert false; [] } }
+}
+
+priv fn auth_test_reply(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pack_unencrypted(mut out, 0x6700_0000_0000_0001u64, body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn auth_test_sha1(data: [u8]) -> [u8; 20] needs { LibCrypto } fails { AuthError } {
+    let h: [u8; 20] = [0u8; 20]
+    auth_sha1(data, mut h)?
+    h
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum AuthFault {
+    Healthy,
+    ResPqNonce,
+    ResPqUnknownKey,
+    ResPqPrime,
+    ResPqSquare,
+    DhNonce,
+    DhServerNonce,
+    DhFail,
+    DhFailBadHash,
+    DhCorruptAnswer,
+    InnerNonce,
+    InnerServerNonce,
+    GeneratorOne,
+    GeneratorEight,
+    GeneratorNonResidue,
+    PublicOne,
+    PublicSmall,
+    PublicLarge,
+    PublicPrimeMinusOne,
+    PrimeUnsafe,
+    PrimeComposite,
+    PrimeShort,
+    ServerTimeAncient,
+    GenNonce,
+    GenServerNonce,
+    GenBadHash,
+    /// Asks for one retry, then accepts.
+    GenRetryOnce,
+    /// Never stops asking.
+    GenRetry,
+    GenRetryBadHash,
+    GenFail,
+    GenUnknown,
+}
+
+/// The server side of the exchange, written from the server's half of the spec.
+priv struct AuthMockDc {
+    fault: AuthFault
+    nonce: [u8; 16]
+    server_nonce: [u8; 16]
+    new_nonce: Vec<u8>
+    prime: Vec<u8>
+    a: Vec<u8>
+    auth_key: Vec<u8>
+    /// The `retry_id` the next `client_DH_inner_data` must carry.
+    retry_id: u64
+    retries: u32
+}
+
+priv fn auth_mock_new(fault: AuthFault) -> AuthMockDc {
+    AuthMockDc {
+        fault: fault,
+        nonce: [0u8; 16],
+        server_nonce: [0xc3u8; 16],
+        new_nonce: [],
+        prime: auth_test_hex(TEST_DH_PRIME),
+        a: std.rand.stream_bytes(77, 256),
+        auth_key: [],
+        retry_id: 0,
+        retries: 0u32,
+    }
+}
+
+/// Returns the TL body of an enveloped client request after checking its header.
+priv fn auth_mock_body(packet: Vec<u8>, cid: u32) -> Vec<u8> {
+    assert read_u64_le(packet, 0) == 0u64
+    assert read_u64_le(packet, 8) % 4u64 == 0u64
+    assert read_u32_le(packet, 16).to_u64() == packet.len() - 20
+    assert read_u32_le(packet, 20) == cid
+    packet.view_of()[20..packet.len()].to_vec()
+}
+
+priv fn auth_mock_flip(x: [u8; 16], on: bool) -> [u8; 16] {
+    let y = x
+    if on {
+        y[7] = y[7] ^ 1u8
+    }
+    y
+}
+
+priv fn auth_mock_res_pq(mut dc: AuthMockDc, packet: Vec<u8>, fingerprint: u64) -> Vec<u8> fails { AuthError } {
+    let body = auth_mock_body(packet, AUTH_CID_REQ_PQ_MULTI)
+    assert body.len() == 20
+    dc.nonce = auth_hash_at(body, 4)
+    let pq: u64 = match dc.fault {
+        .ResPqPrime => 2305843009213693951u64
+        .ResPqSquare => 1206429347u64 * 1206429347u64
+        _ => 1470626929934143021u64
+    }
+    let r = std.bytes.Bytes.new()
+    r.push_u32_le(AUTH_CID_RES_PQ)
+    r.push_bytes(auth_mock_flip(dc.nonce, dc.fault == .ResPqNonce))
+    r.push_bytes(dc.server_nonce)
+    auth_write_uint(mut r, pq)?
+    r.push_u32_le(CID_VECTOR)
+    r.push_u32_le(2u32)
+    r.push_u64_le(0x1111_2222_3333_4444u64)
+    r.push_u64_le(if dc.fault == .ResPqUnknownKey { fingerprint ^ 1u64 } else { fingerprint })
+    auth_test_reply(r.view_of())
+}
+
+/// Inverts RSA_PAD with the private key and records `new_nonce`.
+priv fn auth_mock_unwrap_inner(mut dc: AuthMockDc, encrypted: [u8]) needs { LibCrypto } fails { TlError, CryptoError } {
+    assert encrypted.len() == 256
+    let block = Vec.filled<u8>(256, 0u8)
+    mod_exp(encrypted, auth_test_hex(TEST_RSA_D), auth_test_hex(TEST_RSA_N), mut block)?
+    let temp_key: [u8; 32] = [0u8; 32]
+    sha256_into(block.view_of()[32..256], mut temp_key)?
+    for i in 0..32 {
+        temp_key[i] = temp_key[i] ^ block[i]
+    }
+    let zero_iv: [u8; 32] = [0u8; 32]
+    ige_decrypt(temp_key, zero_iv, mut block.items.slice_mut(32, 256))?
+    let pre = std.bytes.Bytes.new()
+    pre.push_bytes(temp_key)
+    for i in 0..192 {
+        pre.push_byte(block[223 - i])
+    }
+    let h: [u8; 32] = [0u8; 32]
+    sha256_into(pre.view_of(), mut h)?
+    assert std.crypto.ct_eq(h, block.view_of()[224..256])
+
+    let data = pre.view_range(32, 224)
+    let c = TlCursor.new()
+    assert c.read_u32(data)? == AUTH_CID_PQ_INNER_DATA_DC
+    let pq = c.read_bytes_span(data)?
+    assert std.enc.hex_str(data[pq.start..pq.end]) == "1468b766abd90e2d"
+    let p = c.read_bytes_span(data)?
+    let q = c.read_bytes_span(data)?
+    assert p.len() == 4 && q.len() == 4
+    assert std.crypto.ct_eq(c.read_int128(data)?, dc.nonce)
+    assert std.crypto.ct_eq(c.read_int128(data)?, dc.server_nonce)
+    dc.new_nonce = c.read_int128(data)?.to_vec()
+    dc.new_nonce.append_copy(c.read_int128(data)?.to_vec())
+    assert c.read_i32(data)? == 2i32
+    assert c.pos() == 100
+}
+
+priv fn auth_mock_dh_params(mut dc: AuthMockDc, packet: Vec<u8>, fingerprint: u64) -> Vec<u8> needs { LibCrypto } fails { AuthError, TlError, CryptoError } {
+    let body = auth_mock_body(packet, AUTH_CID_REQ_DH_PARAMS)
+    let c = TlCursor.new()
+    let _ = c.read_u32(body)?
+    assert std.crypto.ct_eq(c.read_int128(body)?, dc.nonce)
+    assert std.crypto.ct_eq(c.read_int128(body)?, dc.server_nonce)
+    let p = c.read_bytes_span(body)?
+    let q = c.read_bytes_span(body)?
+    assert std.enc.hex_str(body.view_of()[p.start..p.end]) == "47e8a6a3"
+    assert std.enc.hex_str(body.view_of()[q.start..q.end]) == "48a854ef"
+    assert c.read_u64(body)? == fingerprint
+    let enc = c.read_bytes_span(body)?
+    c.expect_eof(body)?
+    auth_mock_unwrap_inner(mut dc, body.view_of()[enc.start..enc.end])?
+
+    let r = std.bytes.Bytes.new()
+    if dc.fault == .DhFail || dc.fault == .DhFailBadHash {
+        let h = auth_test_sha1(dc.new_nonce)?
+        r.push_u32_le(AUTH_CID_DH_PARAMS_FAIL)
+        r.push_bytes(dc.nonce)
+        r.push_bytes(dc.server_nonce)
+        r.push_bytes(auth_mock_flip(auth_hash_at(h, 4), dc.fault == .DhFailBadHash))
+        return auth_test_reply(r.view_of())
+    }
+
+    let g: u32 = match dc.fault {
+        .GeneratorOne => 1u32
+        .GeneratorEight => 8u32
+        .GeneratorNonResidue => 2u32
+        _ => 3u32
+    }
+    let sent_prime = match dc.fault {
+        .PrimeUnsafe => auth_test_hex(TEST_UNSAFE_PRIME)
+        .PrimeComposite => auth_test_hex(TEST_RSA_N)
+        .PrimeShort => dc.prime.view_of()[0..255].to_vec()
+        _ => dc.prime.clone()
+    }
+    let g_a = Vec.filled<u8>(256, 0u8)
+    let g_be: [u8; 1] = [3u8]
+    // In the group actually sent, so only the prime is wrong in the prime faults
+    let group = if dc.fault == .PrimeShort { dc.prime.clone() } else { sent_prime.clone() }
+    mod_exp(g_be, dc.a, group, mut g_a)?
+    match dc.fault {
+        .PublicOne => {
+            g_a = [1u8]
+        }
+        // 2^1984 - 1
+        .PublicSmall => {
+            g_a = Vec.filled<u8>(248, 0xffu8)
+        }
+        // p - 2^1984 + 1
+        .PublicLarge => {
+            g_a = dc.prime.clone()
+            g_a[7] = g_a[7] - 1u8
+            g_a[255] = g_a[255] + 1u8
+        }
+        .PublicPrimeMinusOne => {
+            g_a = dc.prime.clone()
+            g_a[255] = g_a[255] - 1u8
+        }
+        _ => {}
+    }
+
+    let inner = std.bytes.Bytes.new()
+    inner.push_u32_le(AUTH_CID_SERVER_DH_INNER)
+    inner.push_bytes(auth_mock_flip(dc.nonce, dc.fault == .InnerNonce))
+    inner.push_bytes(auth_mock_flip(dc.server_nonce, dc.fault == .InnerServerNonce))
+    inner.push_u32_le(g)
+    auth_write_bytes(mut inner, sent_prime)?
+    auth_write_bytes(mut inner, g_a)?
+    inner.push_u32_le(if dc.fault == .ServerTimeAncient { 1u32 } else { 1_693_436_745u32 })
+
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes(auth_test_sha1(inner.view_of())?)
+    answer.push_bytes(inner.view_of())
+    while answer.len() % 16 != 0 {
+        answer.push_byte(0xeeu8)
+    }
+    let n = answer.len()
+    let kv = auth_tmp_aes(dc.server_nonce, dc.new_nonce)?
+    ige_encrypt(kv.view_range(0, 32), kv.view_range(32, 64), mut answer.slice_mut(0, n))?
+    if dc.fault == .DhCorruptAnswer {
+        answer.set(n - 40, answer.byte(n - 40) ^ 1u8)
+    }
+
+    r.push_u32_le(AUTH_CID_DH_PARAMS_OK)
+    r.push_bytes(auth_mock_flip(dc.nonce, dc.fault == .DhNonce))
+    r.push_bytes(auth_mock_flip(dc.server_nonce, dc.fault == .DhServerNonce))
+    auth_write_bytes(mut r, answer.view_of())?
+    auth_test_reply(r.view_of())
+}
+
+priv fn auth_mock_dh_gen(mut dc: AuthMockDc, packet: Vec<u8>) -> Vec<u8> needs { LibCrypto } fails { AuthError, TlError, CryptoError } {
+    let body = auth_mock_body(packet, AUTH_CID_SET_CLIENT_DH_PARAMS)
+    let c = TlCursor.new()
+    let _ = c.read_u32(body)?
+    assert std.crypto.ct_eq(c.read_int128(body)?, dc.nonce)
+    assert std.crypto.ct_eq(c.read_int128(body)?, dc.server_nonce)
+    let enc = c.read_bytes_span(body)?
+    c.expect_eof(body)?
+    let plain = body.view_of()[enc.start..enc.end].to_vec()
+    let kv = auth_tmp_aes(dc.server_nonce, dc.new_nonce)?
+    ige_decrypt(kv.view_range(0, 32), kv.view_range(32, 64), mut plain)?
+
+    let inner = plain.view_of()[20..plain.len()]
+    let ic = TlCursor.new()
+    assert ic.read_u32(inner)? == AUTH_CID_CLIENT_DH_INNER
+    assert std.crypto.ct_eq(ic.read_int128(inner)?, dc.nonce)
+    assert std.crypto.ct_eq(ic.read_int128(inner)?, dc.server_nonce)
+    assert ic.read_u64(inner)? == dc.retry_id
+    let g_b = ic.read_bytes_span(inner)?
+    assert std.crypto.ct_eq(auth_test_sha1(inner[0..ic.pos()])?, plain.view_of()[0..20])
+    dc.auth_key = Vec.filled<u8>(256, 0u8)
+    mod_exp(inner[g_b.start..g_b.end], dc.a, dc.prime, mut dc.auth_key)?
+
+    let retry = match dc.fault {
+        .GenRetry | .GenRetryBadHash => true
+        .GenRetryOnce => dc.retries == 0
+        _ => false
+    }
+    if retry {
+        dc.retry_id = read_u64_le(auth_test_sha1(dc.auth_key)?, 0)
+        dc.retries += 1
+    }
+    let (cid, number) = if retry {
+        (AUTH_CID_DH_GEN_RETRY, 2u8)
+    } else {
+        match dc.fault {
+            .GenFail => (AUTH_CID_DH_GEN_FAIL, 3u8)
+            .GenUnknown => (AUTH_CID_RES_PQ, 1u8)
+            _ => (AUTH_CID_DH_GEN_OK, 1u8)
+        }
+    }
+    let pre = std.bytes.Bytes.new()
+    pre.push_bytes(dc.new_nonce)
+    pre.push_byte(number)
+    pre.push_bytes(auth_test_sha1(dc.auth_key)?[0..8])
+    let h = auth_test_sha1(pre.view_of())?
+    let bad_hash = dc.fault == .GenBadHash || dc.fault == .GenRetryBadHash
+
+    let r = std.bytes.Bytes.new()
+    r.push_u32_le(cid)
+    r.push_bytes(auth_mock_flip(dc.nonce, dc.fault == .GenNonce))
+    r.push_bytes(auth_mock_flip(dc.server_nonce, dc.fault == .GenServerNonce))
+    r.push_bytes(auth_mock_flip(auth_hash_at(h, 4), bad_hash))
+    auth_test_reply(r.view_of())
+}
+
+/// Runs the exchange up to the first `set_client_DH_params`, returned as the second value.
+/// A failure inside the mock itself surfaces as `.Entropy`, which no fault case expects.
+priv fn auth_test_agree(mut dc: AuthMockDc) -> (AwaitDhGen, Vec<u8>) needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let e: [u8; 3] = [1u8, 0u8, 1u8]
+    let keys: Vec<RsaPublicKey> = [RsaPublicKey.telegram_test()?, RsaPublicKey.new(auth_test_hex(TEST_RSA_N), e)?]
+    let fingerprint = keys[1].fingerprint
+
+    let q1 = std.bytes.Bytes.new()
+    let s1 = AwaitResPq.start(2i32, move keys, mut q1)?
+    let r1 = auth_mock_res_pq(mut dc, std.bytes.Bytes.into_vec(move q1), fingerprint)?
+
+    let q2 = std.bytes.Bytes.new()
+    let s2 = AwaitResPq.on_res_pq(move s1, r1, mut q2)?
+    let r2 = {
+        errdefer AwaitDhParams.close(move s2)
+        auth_mock_dh_params(mut dc, std.bytes.Bytes.into_vec(move q2), fingerprint) catch { _ => fail .Entropy }
+    }
+
+    let q3 = std.bytes.Bytes.new()
+    let s3 = AwaitDhParams.on_dh_params(move s2, r2, mut q3)?
+    (move s3, std.bytes.Bytes.into_vec(move q3))
+}
+
+/// Runs the whole exchange against a mock DC and returns the client's result plus the server's key.
+priv fn auth_test_handshake(fault: AuthFault) -> (AuthKey, i64, i64, Vec<u8>) needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let dc = auth_mock_new(fault)
+    let (gen, request) = auth_test_agree(mut dc)?
+    let (key, salt, offset) = auth_test_finish(mut dc, move gen, request)?
+    (move key, salt, offset, dc.auth_key.clone())
+}
+
+/// Answers `set_client_DH_params` until the client has a key or gives up.
+priv fn auth_test_finish(mut dc: AuthMockDc, move s: AwaitDhGen, request: Vec<u8>) -> (AuthKey, i64, i64)
+    needs { LibCrypto, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let reply = {
+        errdefer AwaitDhGen.close(move s)
+        auth_mock_dh_gen(mut dc, request) catch { _ => fail .Entropy }
+    }
+    match move AwaitDhGen.on_dh_gen(move s, reply)? {
+        .Complete { auth_key, salt, time_offset_s } => (move auth_key, salt, time_offset_s)
+        .Retry { next, packet } => auth_test_finish(mut dc, move next, packet)?
+    }
+}
+
+test "auth: full handshake with a mock DC yields a key that seals and opens packets both ways" {
+    provide { LibCrypto, std.sys.Random.Live, AuthStoppedClock } {
+        let (key, salt, offset, server_raw) = auth_test_handshake(.Healthy)?
+        let mtp = EncryptedMtp.new(move key, salt)?
+        defer EncryptedMtp.close(move mtp)
+        let srv = AuthKey.from_bytes(server_raw)?
+        defer AuthKey.close(move srv)
+        assert offset == 5i64
+
+        let req = std.bytes.Bytes.new()
+        encode_users_get_self(mut req)
+        let pkt = std.bytes.Bytes.new()
+        let _ = mtp.pack_request(req.view_of(), mut pkt)?
+        let pkt_len = pkt.len()
+        srv.open_packet(.ClientToServer, mut pkt.slice_mut(0, pkt_len))?
+        assert read_i64_le(pkt.view_of(), 24) == salt
+        assert read_u32_le(pkt.view_of(), 56) == CID_USERS_GET_USERS
+
+        let plain = std.bytes.Bytes.new()
+        plain.push_u64_le(salt.to_u64())
+        plain.push_u64_le(mtp.session_id.to_u64())
+        plain.push_u64_le(0x6700_0000_0000_0001u64)
+        plain.push_u32_le(1u32)
+        plain.push_u32_le(4u32)
+        plain.push_u32_le(CID_PONG)
+        let reply = build_server_packet(mut srv, plain.view_of())?
+        let env = mtp.open_packet(mut reply)?
+        assert read_u32_le(reply, env.body_start) == CID_PONG
+    }
+}
+
+test "auth: dh_gen_retry derives a new key under the old key's retry_id, and only 5 times" {
+    provide { LibCrypto, std.sys.Random.Live, AuthStoppedClock } {
+        let dc = auth_mock_new(.GenRetryOnce)
+        let (gen, first) = auth_test_agree(mut dc)?
+        let reply = {
+            errdefer AwaitDhGen.close(move gen)
+            auth_mock_dh_gen(mut dc, first)?
+        }
+        let refused = dc.auth_key.clone()
+        assert auth_is_dh_gen_retry(reply) && dc.retry_id != 0
+        let (next, second) = match move AwaitDhGen.on_dh_gen(move gen, reply)? {
+            .Retry { next, packet } => (move next, move packet)
+            .Complete { auth_key, .. } => {
+                AuthKey.close(move auth_key)
+                fail AuthError.DhGenRetry
+            }
+        }
+        assert read_u64_le(second, 8) > read_u64_le(first, 8)
+        // The mock checks that this request carries the refused key's hash as retry_id
+        let (auth_key, _, offset) = auth_test_finish(mut dc, move next, second)?
+        defer AuthKey.close(move auth_key)
+        assert dc.retries == 1 && offset == 5i64 && dc.auth_key != refused
+        assert std.crypto.ct_eq(auth_key.key_id, auth_test_sha1(dc.auth_key)?[12..20])
+
+        let stubborn = auth_mock_new(.GenRetry)
+        let (doomed, request) = auth_test_agree(mut stubborn)?
+        assert try {
+            let (key, _, _) = auth_test_finish(mut stubborn, move doomed, request)?
+            AuthKey.close(move key)
+            false
+        } catch {
+            AuthError.DhGenRetry => true
+            _ => ?
+        }
+        // The first attempt plus 5 retries
+        assert stubborn.retries == 6
+    }
+}
+
+/// The error a faulty DC provokes, or `.None` if the handshake succeeded.
+priv fn auth_test_fault(fault: AuthFault) -> Option<AuthError> needs { LibCrypto, std.sys.Random, std.sys.Clock } {
+    match move try auth_test_handshake(fault) {
+        .Ok((key, _, _, _)) => {
+            AuthKey.close(move key)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "auth: every injected server fault is rejected with its own error" {
+    let cases: Vec<(AuthFault, AuthError)> = [
+        (.ResPqNonce, .NonceMismatch),
+        (.ResPqUnknownKey, .UnknownFingerprint),
+        (.ResPqPrime, .InvalidPq),
+        (.ResPqSquare, .InvalidPq),
+        (.DhNonce, .NonceMismatch),
+        (.DhServerNonce, .ServerNonceMismatch),
+        (.DhFail, .DhParamsFail),
+        (.DhFailBadHash, .NewNonceHashMismatch),
+        (.DhCorruptAnswer, .InvalidAnswer),
+        (.InnerNonce, .NonceMismatch),
+        (.InnerServerNonce, .ServerNonceMismatch),
+        (.GeneratorOne, .Dh { error: .BadGenerator }),
+        (.GeneratorEight, .Dh { error: .BadGenerator }),
+        (.GeneratorNonResidue, .Dh { error: .BadGenerator }),
+        (.PublicOne, .Dh { error: .PublicValueOutOfRange }),
+        (.PublicSmall, .Dh { error: .PublicValueOutOfRange }),
+        (.PublicLarge, .Dh { error: .PublicValueOutOfRange }),
+        (.PublicPrimeMinusOne, .Dh { error: .PublicValueOutOfRange }),
+        (.PrimeUnsafe, .Dh { error: .UnsafePrime }),
+        (.PrimeComposite, .Dh { error: .UnsafePrime }),
+        (.PrimeShort, .Dh { error: .UnsafePrime }),
+        (.ServerTimeAncient, .InvalidServerTime { server_time: 1i32 }),
+        (.GenNonce, .NonceMismatch),
+        (.GenServerNonce, .ServerNonceMismatch),
+        (.GenBadHash, .NewNonceHashMismatch),
+        (.GenRetry, .DhGenRetry),
+        (.GenRetryBadHash, .NewNonceHashMismatch),
+        (.GenFail, .DhGenFail),
+        (.GenUnknown, .Malformed { error: .UnexpectedConstructor { id: AUTH_CID_RES_PQ } }),
+    ]
+    provide { LibCrypto, std.sys.Random.Live, AuthStoppedClock } {
+        for (fault, want) in cases {
+            let got = auth_test_fault(fault)
+            std.r#test.assert_eq("$fault: got $got", got, Option.Some(want))
+        }
+    }
+}
+
+// Transcript from the `grammers-mtproto` 0.12 test suite (MIT OR Apache-2.0): a real exchange with
+// Telegram's test DC, so nothing here depends on the mock DC agreeing with the client.
+test "auth: replays a recorded Telegram handshake to the same request, key, salt and time offset" {
+    let script = auth_test_hex("4e44b426241e8b839153122d44585ac6")
+    let step2 = auth_test_hex("b9dce68b05ef760fa7edfefeff45aaa8afbac11dc3d333bc3132fd16ab816d63ed93c5bef9d0452add8164a2d5df5804277ee5a06fd4523372707ddbd8106d03766d76fb8bec672bdcddcd225f7766b83663b32a0fda1055175c5582edd10430937666be4fd15510ba5f19aa645973b6e4e9270efac25b58741635fe84dd0af07a4686f750bf34de1073f1e7fa24e9b01a76e537504bd52b8195e5b78c9af2baa982454e1a99eeae0f35944089ad12726d2433a2c18c9698a725364f9c4e939ce4f1aee3891e58b85de90c88cc2eaef5db1841a594c0edc13cb4b7480a7e564fe892f82282d03ed07eb5ceac6644247bb137241166fe194756dfcffd68c6c345")
+    // new_nonce (32), RSA_PAD padding (92) and temp_key (32)
+    script.append_copy(step2.view_of()[0..156].to_vec())
+    // b (256) and AES padding (12)
+    script.append_copy(auth_test_hex("8fc3605a4604cbb5461fdeff439c761150083cdd502550558e92c730d46c9caf0b1b2d64d2c264942c50d98694fff604fdd2bd87f2cafb719bc55e65a1f60b08809660a650721c40d56fc9c792df1d463aad1718c6924b7bdffbe395f14633d33fc38ce47c18a1561b83a5c66d29f9e292637127471c3baab0028ae42796b689e53a7f9ab5f0ee6d3fb658d847c1abca509fc4ed0d45edbb1c946488910d8d78fa0767255b57a7c3898da8d26625bde40c5a0e80b581408ecd95a17d396dc7574a8ed3cbc4c085197ffaad29c18e577eb292aa8b98caa92efd6f9536049b5a7defc861e270eca90c55b9585405cb96f3e6ea754850b09e7a59ba5fd92d357982915d39752aaa2ec16b6cbde6a6c33971"))
+    provide { LibCrypto, AuthScriptedRandom(move script), AuthStoppedClock } {
+        let keys: Vec<RsaPublicKey> = [RsaPublicKey.telegram_production()?, RsaPublicKey.telegram_test()?]
+        let q1 = std.bytes.Bytes.new()
+        let s1 = AwaitResPq.start(2i32, move keys, mut q1)?
+        assert std.enc.hex_str(q1.view_range(20, q1.len())) == "f18e7ebe4e44b426241e8b839153122d44585ac6"
+
+        let q2 = std.bytes.Bytes.new()
+        let r1 = auth_test_reply(auth_test_hex("632416054e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d62833030819546f942a11278d00000015c4b51c0300000003268d20df9858b2029f4ba16d109296216be86c022bb4c3"))
+        let s2 = AwaitResPq.on_res_pq(move s1, r1, mut q2)?
+
+        let q3 = std.bytes.Bytes.new()
+        let r2 = auth_test_reply(auth_test_hex("5c07e8d04e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d6283303fe500200fd064e91012ade621b26a48ac7dc8b2c8670ed67092a00fe8c936483e4b02822c3cc655aaffe00542e311df5abdaa645b1da85ca50a6c7b0e7cc7cb2b23d42c84e288bb3b5cfe313e1ebafe19833916df4d1f58dba62e0ac49cac17a31b8b0d57d43eefda546d67e80e311c4b213adec9635c73f75a18ffb26fb71391523bd5ddfcc8be51b36d6b2552394c511ec935d53811a981baca62a2b58cbfe96f1b35e118e5e17456994aea931839925c4578f281f3f129d28026ec80224617a9ca8c615a12fba9c53e774476567f07b01a59d2e6635e39c16dc0a54679f3b54b0482f1cbeac821147d93d7365f4e23fb5794eb5fd4ffdc6456638ea32f641f49ee705e7b0da71cb75753e2f4f80d5af07edb017948f332e34a9c5886b0c86281e0e7228d5a652a9faaf819f7686c099186169aaa377c136fac57b69b7f7b383aaece652f8dcb14e0dfb23e2a65330307a74c31c508cc504450fa208eee14d8bbead1c1f90ccfc183ae1d3345c62424ea3477776204e8fe69efbb6a27b168913d3babaca30aa1c9589d6655b2ad4cd59f67e9b3957ab3270d70afab9bd488a6c5f39ca739ca8947def00cdb8812152731710f5108235775a019d3b4986d6b720b05167b4ee731a10a29fc1e03c42e99d8ff5cf64f45070c2f5ce485ea5fddc281728b6e4d0dea561c9097e3f8a54b055b0c069a9f8207520f6429eb5225c985e3379f2cf6754f56d414fcd00d502e69223b911b915978e0890a9ef128715b828bf3fda3fee6c7b9b2621d971a6f7820f89f4c4c2ab29dec00007c3ec6cead64f7f5802d5e6a4a16a185cfbfced5351fa68380e"))
+        let s3 = AwaitDhParams.on_dh_params(move s2, r2, mut q3)?
+        assert std.enc.hex_str(q3.view_range(20, q3.len())) == "1f5f04f54e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d6283303fe500100def448d48c608480bab65df3f8990be8011f7b415a6f8113617bea749b8b0ea6a937987b18cc4dcce8197efdcf8d6ec6af7fc3364b4945df77e4a1ae9db7acea4abcd73247edb36bde20fc969c1d55717277afe0bc31a9ee99f7d822f91fa2dc69c868a19511b162d55e0814d0292b7708b67d57eb04569349d5a20ffe85c0141fc17e9bbbaf207bef56e66decda718c52c45273f868c2eff89bb06355cd515fbfe123d719b244234867d2889c9d0e4436ba644076e5014a78af60b2f0e1b30285f4f71539bcf8c506ccafd62cfcd1b040fe5e35bb30e519ad56d753100f604e3ea5d02409d74dd3ab0861227410f1e13591cf2a638347e6c6d0bcae14e0e8753313b51daee40a67407b5cc8b213856a290a0c7b6cda9ff9c58d69faaf6a748cff05512b69f1380f7a36843edecdc764048bc16d9808f353a9caf6d49ca8b717c8f6de037518a444931a7da2b80f16d0"
+
+        let r3 = auth_test_reply(auth_test_hex("34f7cb3b4e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d628330313b781a0de4ab6bc7ab414cbe13f9f86"))
+        let (key, salt, offset) = match move AwaitDhGen.on_dh_gen(move s3, r3)? {
+            .Complete { auth_key, salt, time_offset_s } => (move auth_key, salt, time_offset_s)
+            .Retry { next, .. } => {
+                AwaitDhGen.close(move next)
+                fail AuthError.DhGenRetry
+            }
+        }
+        defer AuthKey.close(move key)
+        assert salt == 4459407212920268508i64
+        assert offset == 0i64
+
+        // Same key bytes: a packet sealed under the expected key opens under the negotiated one
+        let want = AuthKey.from_bytes(auth_test_hex("7582e48ad36cd6eef7944ac9bd7027de9ee3202543b68850ac01e1221350f7174e6c3771c9d86b3075f777539c23d053e9da9a1510d49e8fa0ad76a016ce28bfe3543dde69959bc682dab762b95a36629a8438e65baa53cc79b551c23d555c7675a36f4ece90882ece497d28a903409b780a8a80516cb0f8534fee3a67530beb2b1929626e07c2a052c4870b18b0a626606ca05cb13668a65aee3fa32cbebf1b3a56532138cb22c017cac44a292021902eea9b9f906c6be19c9203c7bb3ebc5f1b2044d0a90cb008f7248c3ae4449e0895b6090abb04c24131c2948bd27d879ecb934e50a46671f987653385ab388e4fa1ddd4c95743111e08bf11fef1f8f739"))?
+        defer AuthKey.close(move want)
+        assert std.crypto.ct_eq(key.key_id, want.key_id)
+        let body = Vec.filled<u8>(64, 0x42u8)
+        let mk = want.seal(.ServerToClient, mut body)?
+        key.open(.ServerToClient, mk, mut body)?
+    }
+}
+
+// Vector from the `grammers-crypto` 0.12 test suite (MIT OR Apache-2.0).
+test "auth: RSA_PAD matches the grammers known-answer vector" {
+    let rnd = auth_test_hex("12270000635593b03fee033d0672f9afddf9124de9e77df6251806cba93482e4c9e6e06e7d44e4c4baae821aff91af44789689faaee9bdfc7b2df8c08709afe57396c4638ceaa0dc30114f82447e81d3b53edc423b32660c43a5b8ad057b64500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007dada0920c4973913229e0f881aec7b9db0c392d34f52fb0995ea493ecb4c09d")
+    let script = rnd.view_of()[0..96].to_vec()
+    // The vector's first temp_key yields a block >= n, so it also covers the redraw: grammers
+    // retries with temp_key + 1
+    script.append_copy(rnd.view_of()[192..224].to_vec())
+    script.append_copy(rnd.view_of()[192..224].to_vec())
+    script[159] = script[159] + 1u8
+    provide { LibCrypto, AuthScriptedRandom(move script) } {
+        let key = RsaPublicKey.telegram_test()?
+        let got = auth_rsa_pad(key, auth_test_hex("955ff5a9081a8e635f5743de9b00000004453dc27100000004622f1fcb000000f7a81627bbf511fa4afef71e94a0937474586c1add9198dda81a5df8393871c8293623c5fb968894af1be7dfe9c7be813f9307789242fd0cb0c16a5cb39a8d3e"))?
+        assert std.enc.hex_str(got) == "b610642a828b4a61fe32931815cae318d311660580f1e0df768f3140f4d37dfcfcac0c2870318de4ff2d2e0e9669bcfdc0bad06cadb1b59d9726b427368a9c7b4fc0d5e7b2e99fc571968705c03acf5341fd7021bef653fa77b3776ae430e366fc46d232459ebe128b08d80e049ae579a48b56ca93b520709468587c81af96666046e9ea85091d729e921e8d8a36f57b27644052dae7387c7f4131701d59cda75251dac66c94276280ef950d3c44c21e5a2454f7da7a6818cf23ae9c490b72b2170d7cbc24f8a93db739d76f2d241c78b80123faaff3e664f074d6375d794dbf2800a0b5bb48d54eceafedfb355bfbebd287d9023264e3b53627888250787a9e"
+    }
+}
+
+test "auth: Telegram's published RSA keys hash to their published fingerprints" {
+    provide { LibCrypto } {
+        assert RsaPublicKey.telegram_production()?.fingerprint == 0xd09d_1d85_de64_fd85u64
+        assert RsaPublicKey.telegram_test()?.fingerprint == 0xb258_98df_208d_2603u64
+        for dc_id in [2i32, -2i32] {
+            let keys = RsaPublicKey.for_dc(dc_id)?
+            assert keys.len() == 1 && keys[0].fingerprint == 0xd09d_1d85_de64_fd85u64
+        }
+        for dc_id in [10002i32, -10002i32] {
+            let keys = RsaPublicKey.for_dc(dc_id)?
+            assert keys.len() == 1 && keys[0].fingerprint == 0xb258_98df_208d_2603u64
+        }
+        let n = auth_test_hex(TEST_RSA_N)
+        let one: [u8; 1] = [1u8]
+        let e: [u8; 3] = [1u8, 0u8, 1u8]
+        assert (try RsaPublicKey.new(n, one)) is .Err(.InvalidRsaKey)
+        assert (try RsaPublicKey.new(n.view_of()[0..255], e)) is .Err(.InvalidRsaKey)
+    }
+}
+
+test "auth: validate_dh accepts safe primes at the exact range edges and only for residue generators" {
+    provide { LibCrypto } {
+        let p = auth_test_hex(TEST_DH_PRIME)
+        // 2^1984 and p - 2^1984 are the smallest and largest accepted values
+        let lo = Vec.filled<u8>(249, 0u8)
+        lo[0] = 1u8
+        let hi = p.clone()
+        hi[7] = hi[7] - 1u8
+        validate_dh(p, 3u32, lo)?
+        validate_dh(p, 3u32, hi)?
+        validate_dh_public(p, lo)?
+        validate_dh_public(p, hi)?
+        hi[255] = hi[255] + 1u8
+        assert (try validate_dh_public(p, hi)) is .Err(.PublicValueOutOfRange)
+        assert (try validate_dh_public(p, lo.view_of()[1..249])) is .Err(.PublicValueOutOfRange)
+
+        for g in [4u32, 7u32] {
+            validate_dh(p, g, lo)?
+        }
+        for g in [0u32, 2u32, 5u32, 6u32, 8u32, std.u32.MAX] {
+            assert (try validate_dh(p, g, lo)) is .Err(.BadGenerator)
+        }
+        validate_dh(auth_test_hex(TEST_RFC3526_PRIME), 2u32, lo)?
+
+        // Both p and (p - 1) / 2 have to be prime
+        assert (try validate_dh(auth_test_hex(TEST_COMPOSITE), 3u32, lo)) is .Err(.UnsafePrime)
+        assert (try validate_dh(auth_test_hex(TEST_UNSAFE_PRIME), 3u32, lo)) is .Err(.UnsafePrime)
+    }
+}
+
+test "auth: malformed envelopes and truncated bodies fail instead of trapping" {
+    let good = auth_test_reply([1u8, 2u8, 3u8, 4u8])
+    assert open_unencrypted(good)?.start == 20
+    for n in 0..good.len() {
+        if n != 4 {
+            assert (try open_unencrypted(good.view_of()[0..n])) is .Err(.InvalidEnvelope)
+        }
+    }
+    // Nonzero auth_key_id, even msg_id, wrong length
+    for at in [0u64, 8, 16] {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 1u8
+        assert (try open_unencrypted(bad)) is .Err(.InvalidEnvelope)
+    }
+    assert (try open_unencrypted([0x6cu8, 0xfeu8, 0xffu8, 0xffu8])) == Result.Err(AuthError.ServerError { code: -404i32 })
+
+    let res_pq = auth_test_hex("632416054e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d62833030819546f942a11278d00000015c4b51c0300000003268d20df9858b2029f4ba16d109296216be86c022bb4c3")
+    for n in 0..res_pq.len() {
+        assert (try auth_parse_res_pq(res_pq.view_of()[0..n])).is_err()
+    }
+    for hex in ["5c07e8d04e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d6283303fe500200fd064e91012ade621b26a48ac7dc8b2c8670ed67092a00fe8c936483e4b02822c3cc655aaffe00542e311df5abdaa645b1da85ca50a6c7b0e7cc7cb2b23d42c84e288bb3b5cfe313e1ebafe19833916df4d1f58dba62e0ac49cac17a31b8b0d57d43eefda546d67e80e311c4b213adec9635c73f75a18ffb26fb71391523bd5ddfcc8be51b36d6b2552394c511ec935d53811a981baca62a2b58cbfe96f1b35e118e5e17456994aea931839925c4578f281f3f129d28026ec80224617a9ca8c615a12fba9c53e774476567f07b01a59d2e6635e39c16dc0a54679f3b54b0482f1cbeac821147d93d7365f4e23fb5794eb5fd4ffdc6456638ea32f641f49ee705e7b0da71cb75753e2f4f80d5af07edb017948f332e34a9c5886b0c86281e0e7228d5a652a9faaf819f7686c099186169aaa377c136fac57b69b7f7b383aaece652f8dcb14e0dfb23e2a65330307a74c31c508cc504450fa208eee14d8bbead1c1f90ccfc183ae1d3345c62424ea3477776204e8fe69efbb6a27b168913d3babaca30aa1c9589d6655b2ad4cd59f67e9b3957ab3270d70afab9bd488a6c5f39ca739ca8947def00cdb8812152731710f5108235775a019d3b4986d6b720b05167b4ee731a10a29fc1e03c42e99d8ff5cf64f45070c2f5ce485ea5fddc281728b6e4d0dea561c9097e3f8a54b055b0c069a9f8207520f6429eb5225c985e3379f2cf6754f56d414fcd00d502e69223b911b915978e0890a9ef128715b828bf3fda3fee6c7b9b2621d971a6f7820f89f4c4c2ab29dec00007c3ec6cead64f7f5802d5e6a4a16a185cfbfced5351fa68380e", "34f7cb3b4e44b426241e8b839153122d44585ac665ba0b393e1094329eda2c42d628330313b781a0de4ab6bc7ab414cbe13f9f86"] {
+        let reply = auth_test_hex(hex)
+        for n in 0..reply.len() {
+            assert (try auth_parse_reply(reply.view_of()[0..n])).is_err()
+        }
+    }
+}

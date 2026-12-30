@@ -1,0 +1,78 @@
+namespace blueblood
+
+/// Counts every attempt to open a connection and refuses it.
+priv layer CountedNet(move attempts: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = attempts.with { a => a.fetch_add(1, .SeqCst) }
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let _ = attempts.with { a => a.fetch_add(1, .SeqCst) }
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+/// An environment with only these `NAME=value` entries.
+priv fn probe_env(entries: [str]) -> std.sys.EnvMap fails { std.Malformed, NotFound } {
+    let pairs: Vec<(str, str)> = []
+    for entry in entries {
+        let at = entry.find("=")?
+        pairs.push((entry[0..at].clone(), entry[at + 1..entry.len()].clone()))
+    }
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "the probes refuse to touch the network unless BLUEBLOOD_LIVE is exactly 1" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let attempts = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move attempts)
+        provide { CountedNet(move attempts.share()), std.sys.Stdio.Capture } {
+            for live in ["", "0", "true", " 1", "11"] {
+                let env = probe_env(["BLUEBLOOD_LIVE=$live", "BLUEBLOOD_API_ID=17", "BLUEBLOOD_API_HASH=x", "BLUEBLOOD_TEST_BOT_TOKEN=1:x"])?
+                provide { std.sys.Env.Fixed(move env) } { assert run_probe_dc() == 2 && run_probe_account() == 2 }
+            }
+            let unset = probe_env(["BLUEBLOOD_API_ID=17", "BLUEBLOOD_API_HASH=x", "BLUEBLOOD_TEST_BOT_TOKEN=1:x"])?
+            provide { std.sys.Env.Fixed(move unset) } { assert run_probe_dc() == 2 && run_probe_account() == 2 }
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Set BLUEBLOOD_LIVE=1 to allow it")
+            // Allowed, but without credentials there is still nothing to connect with.
+            let bare = probe_env(["BLUEBLOOD_LIVE=1"])?
+            provide { std.sys.Env.Fixed(move bare) } { assert run_probe_dc() == 2 && run_probe_account() == 2 }
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("set BLUEBLOOD_API_ID")
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert attempts.with { a => a.load(.SeqCst) } == 0
+            // The counter does see an attempt.
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 9)?
+            let opened: Option<std.os.Fd> = try std.sys.Net.connect(addr, .None)
+            if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            assert attempts.with { a => a.load(.SeqCst) } == 1
+        }
+    }
+}
+
+test "probe credentials and logins are checked before use" {
+    for id in ["", "0", "-1", "x", "4294967296"] {
+        let env = probe_env(["BLUEBLOOD_LIVE=1", "BLUEBLOOD_API_HASH=x", "BLUEBLOOD_API_ID=$id"])?
+        provide { std.sys.Env.Fixed(move env) } { assert probe_gate().is_err() }
+    }
+    let no_hash = probe_env(["BLUEBLOOD_LIVE=1", "BLUEBLOOD_API_ID=17"])?
+    provide { std.sys.Env.Fixed(move no_hash) } { assert probe_gate().is_err() }
+    let full = probe_env(["BLUEBLOOD_LIVE=1", "BLUEBLOOD_API_ID=17", "BLUEBLOOD_API_HASH=x"])?
+    provide { std.sys.Env.Fixed(move full) } {
+        assert probe_gate() is .Ok(creds) && creds.api_id == 17 && creds.api_hash == "x"
+        assert probe_login().is_err()
+    }
+    // Only Telegram's reserved test numbers (DCs 1..3), never a real one or empty bot token.
+    let empty_bot = probe_env(["BLUEBLOOD_TEST_BOT_TOKEN="])?
+    provide { std.sys.Env.Fixed(move empty_bot) } { assert probe_login().is_err() }
+    for phone in ["", "+15550001", "99966", "999662000", "99966200011", "99966x0001", "9996720001", "9996600001", "9996640001", "9996690001"] {
+        let env = probe_env(["BLUEBLOOD_TEST_PHONE=$phone"])?
+        provide { std.sys.Env.Fixed(move env) } { assert probe_login().is_err() }
+    }
+    let reserved = probe_env(["BLUEBLOOD_TEST_PHONE=9996620001"])?
+    provide { std.sys.Env.Fixed(move reserved) } {
+        assert probe_login() is .Ok(.Phone { number, code, password }) && number == "9996620001" && code == "22222" && password == ""
+    }
+    let cfg = probe_config(ProbeCredentials { api_id: 17, api_hash: "x" })
+    assert cfg.test_mode && cfg.dc_endpoints[0].ip == "149.154.167.40" && cfg.store_path.is_none()
+}

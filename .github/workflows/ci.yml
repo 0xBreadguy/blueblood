@@ -1,0 +1,267 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_NO_VERDICT_CACHE: "1"
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (no system OpenSSL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install pinned Blood toolchain
+        run: |
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood-dist
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood-dist
+          blood_bin="$(find /tmp/blood-dist -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+
+      - name: Check, lint and run offline Blood tests (default + ASan)
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+          blood test --asan
+
+      - name: Build CLI, run selftest and verify benchmark error path
+        run: |
+          blood build blueblood.main --opt 3 --lto thin -o ./blueblood
+          ./blueblood selftest
+          rc=0
+          ./blueblood fixtures nonexistent_benchmark || rc=$?
+          test "$rc" -eq 2
+
+      - name: Build C-ABI cdylib, run C smoke test and verify linkage/exports
+        run: |
+          blood build blueblood --opt 3 --lto thin --emit cdylib --emit-header ./blueblood.h -o ./libblueblood.so
+          cat <<'EOF' > /tmp/cabi_smoke.c
+          #include <assert.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include "blueblood.h"
+
+          int main(void) {
+              assert(blood_thread_enter() == 0);
+              assert(blueblood_factorize_p(1470626929934143021ULL) == 1206429347ULL);
+
+              uint8_t base[1] = {4};
+              uint8_t exp[1] = {13};
+              uint8_t mod[2] = {0x01, 0xf1};
+              uint8_t out[4];
+              assert(blueblood_dh_modexp(base, sizeof base, exp, sizeof exp, mod, sizeof mod, out, sizeof out) == 1);
+              assert(out[0] == 0 && out[1] == 0 && out[2] == 0x01 && out[3] == 0xbd);
+
+              uint8_t raw[256];
+              for (int i = 0; i < 256; i++) raw[i] = (uint8_t)i;
+              uint64_t k = blueblood_key_new(raw, sizeof raw);
+              assert(k != 0);
+              uint8_t body[32];
+              memset(body, 0x5a, sizeof body);
+              uint8_t mk[16];
+              assert(blueblood_seal(k, blueblood_Direction_ClientToServer, body, sizeof body, mk, sizeof mk) == 1);
+              assert(blueblood_open(k, blueblood_Direction_ClientToServer, mk, sizeof mk, body, sizeof body) == 1);
+              for (int i = 0; i < 32; i++) assert(body[i] == 0x5a);
+              assert(blueblood_key_free(k) == 1);
+              blood_thread_leave();
+              return 0;
+          }
+          EOF
+          clang -O2 -Wall -Wextra -I. /tmp/cabi_smoke.c -L. -Wl,-rpath,"$PWD" -lblueblood -o /tmp/cabi_smoke
+          /tmp/cabi_smoke
+
+          for bin in ./blueblood ./libblueblood.so; do
+            dyn="$(readelf -d "$bin")"
+            needed="$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')"
+            test -n "$needed"
+            while IFS= read -r lib; do
+              case "$lib" in
+                libc.so.6|ld-linux-x86-64.so.2|libdl.so.2|libpthread.so.0|libm.so.6) ;;
+                *)
+                  echo "unexpected dynamic dependency in $bin: $lib" >&2
+                  exit 1
+                  ;;
+              esac
+            done <<< "$needed"
+          done
+
+          nm -D --defined-only ./libblueblood.so | awk '{print $3}' | LC_ALL=C sort > /tmp/exports.actual
+          cat <<'EOF' > /tmp/exports.expected
+          blood_cdylib_last_trap
+          blood_last_trap_code
+          blood_last_trap_msg
+          blood_thread_enter
+          blood_thread_leave
+          blueblood_auth_finish
+          blueblood_auth_free
+          blueblood_auth_new
+          blueblood_auth_step
+          blueblood_crc32
+          blueblood_dh_modexp
+          blueblood_factorize_p
+          blueblood_key_free
+          blueblood_key_id
+          blueblood_key_new
+          blueblood_open
+          blueblood_seal
+          EOF
+          diff -u /tmp/exports.expected /tmp/exports.actual
+
+      - name: Verify offline rebuild with cached AWS-LC archive
+        env:
+          BLOOD_OFFLINE: "1"
+        run: |
+          blood build blueblood.main --opt 3 --lto thin -o ./blueblood-offline
+          ./blueblood-offline selftest
+
+      - name: Run benchmark harness unit tests
+        run: python3 -m unittest discover -s bench
+
+  macos-arm64:
+    runs-on: macos-15
+    env:
+      BLOOD_SHA256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain (no Homebrew OpenSSL)
+        run: |
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p /tmp/blood-dist
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood-dist
+          blood_bin="$(find /tmp/blood-dist -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+
+      - name: Check, lint and run offline Blood tests
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+
+      - name: Build CLI, verify portable EVP kernel selftest and error path
+        run: |
+          blood build blueblood.main --opt 3 --lto thin -o ./blueblood
+          out="$(./blueblood selftest)"
+          echo "$out"
+          echo "$out" | grep -q 'selftest ok (kernel=1)'
+          rc=0
+          ./blueblood fixtures nonexistent_benchmark || rc=$?
+          test "$rc" -eq 2
+
+      - name: Build C-ABI cdylib, run C smoke test and verify linkage/exports
+        run: |
+          blood build blueblood --opt 3 --lto thin --emit cdylib --emit-header ./blueblood.h -o ./libblueblood.dylib
+          cat <<'EOF' > /tmp/cabi_smoke.c
+          #include <assert.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include "blueblood.h"
+
+          int main(void) {
+              assert(blood_thread_enter() == 0);
+              assert(blueblood_factorize_p(1470626929934143021ULL) == 1206429347ULL);
+
+              uint8_t base[1] = {4};
+              uint8_t exp[1] = {13};
+              uint8_t mod[2] = {0x01, 0xf1};
+              uint8_t out[4];
+              assert(blueblood_dh_modexp(base, sizeof base, exp, sizeof exp, mod, sizeof mod, out, sizeof out) == 1);
+              assert(out[0] == 0 && out[1] == 0 && out[2] == 0x01 && out[3] == 0xbd);
+
+              uint8_t raw[256];
+              for (int i = 0; i < 256; i++) raw[i] = (uint8_t)i;
+              uint64_t k = blueblood_key_new(raw, sizeof raw);
+              assert(k != 0);
+              uint8_t body[32];
+              memset(body, 0x5a, sizeof body);
+              uint8_t mk[16];
+              assert(blueblood_seal(k, blueblood_Direction_ClientToServer, body, sizeof body, mk, sizeof mk) == 1);
+              assert(blueblood_open(k, blueblood_Direction_ClientToServer, mk, sizeof mk, body, sizeof body) == 1);
+              for (int i = 0; i < 32; i++) assert(body[i] == 0x5a);
+              assert(blueblood_key_free(k) == 1);
+              blood_thread_leave();
+              return 0;
+          }
+          EOF
+          clang -O2 -Wall -Wextra -I. /tmp/cabi_smoke.c -L. -Wl,-rpath,"$PWD" -lblueblood -o /tmp/cabi_smoke
+          /tmp/cabi_smoke
+
+          for bin in ./blueblood ./libblueblood.dylib; do
+            otool_out="$(otool -L "$bin")"
+            if [ "$bin" = "./libblueblood.dylib" ]; then
+              id_line="$(printf '%s\n' "$otool_out" | sed -n '2p' | awk '{print $1}')"
+              case "$id_line" in
+                *libblueblood.dylib) ;;
+                *)
+                  echo "unexpected install name in $bin: $id_line" >&2
+                  exit 1
+                  ;;
+              esac
+              deps="$(printf '%s\n' "$otool_out" | tail -n +3 | awk '{print $1}')"
+            else
+              deps="$(printf '%s\n' "$otool_out" | tail -n +2 | awk '{print $1}')"
+            fi
+            test -n "$deps"
+            while IFS= read -r dep; do
+              case "$dep" in
+                /usr/lib/libSystem.B.dylib|/usr/lib/libiconv.2.dylib|/usr/lib/libobjc.A.dylib|/System/Library/Frameworks/CoreFoundation.framework/*|/System/Library/Frameworks/Security.framework/*) ;;
+                *)
+                  echo "unexpected dynamic dependency in $bin: $dep" >&2
+                  exit 1
+                  ;;
+              esac
+            done <<< "$deps"
+          done
+
+          nm -gU ./libblueblood.dylib | awk '{print $3}' | LC_ALL=C sort > /tmp/exports.actual
+          cat <<'EOF' > /tmp/exports.expected
+          _blood_cdylib_last_trap
+          _blood_last_trap_code
+          _blood_last_trap_msg
+          _blood_thread_enter
+          _blood_thread_leave
+          _blueblood_auth_finish
+          _blueblood_auth_free
+          _blueblood_auth_new
+          _blueblood_auth_step
+          _blueblood_crc32
+          _blueblood_dh_modexp
+          _blueblood_factorize_p
+          _blueblood_key_free
+          _blueblood_key_id
+          _blueblood_key_new
+          _blueblood_open
+          _blueblood_seal
+          EOF
+          diff -u /tmp/exports.expected /tmp/exports.actual
+
+      - name: Verify offline rebuild with cached AWS-LC archive
+        env:
+          BLOOD_OFFLINE: "1"
+        run: |
+          blood build blueblood.main --opt 3 --lto thin -o ./blueblood-offline
+          ./blueblood-offline selftest

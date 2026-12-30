@@ -1,0 +1,1681 @@
+namespace blueblood
+
+// ============================================================================
+// Deterministic Unit Tests for PeerCache, UpdateTracker, files.blood & Client
+// ============================================================================
+
+priv fn test_client_config() -> ClientConfig {
+    ClientConfig {
+        api_id: 12345,
+        api_hash: "0123456789abcdef0123456789abcdef",
+        system_version: "Linux",
+        app_version: "0.1.0",
+        transport: .Abridged,
+        obfuscated: false,
+        dc_endpoints: [DcEndpoint { dc_id: 2, ip: "127.0.0.1", port: 443, is_v6: false, media_only: false, tcpo_only: false }],
+    }
+}
+
+priv fn make_test_user(id: i64, access_hash: Option<i64>, is_min: bool) -> blueblood.tl.User {
+    .UserData(blueblood.tl.UserData {
+        r#self: false,
+        contact: false,
+        mutual_contact: false,
+        deleted: false,
+        bot: false,
+        bot_chat_history: false,
+        bot_nochats: false,
+        verified: false,
+        restricted: false,
+        min: is_min,
+        bot_inline_geo: false,
+        support: false,
+        scam: false,
+        apply_min_photo: false,
+        fake: false,
+        bot_attach_menu: false,
+        premium: false,
+        attach_menu_enabled: false,
+        bot_can_edit: false,
+        close_friend: false,
+        stories_hidden: false,
+        stories_unavailable: false,
+        contact_require_premium: false,
+        bot_business: false,
+        bot_has_main_app: false,
+        bot_forum_view: false,
+        bot_forum_can_manage_topics: false,
+        bot_can_manage_bots: false,
+        bot_guestchat: false,
+        bot_guard: false,
+        bot_forum_sidebar: false,
+        id: id,
+        access_hash: access_hash,
+        first_name: .Some("Alice"),
+        last_name: .None,
+        username: .Some("alice"),
+        phone: .None,
+        photo: .None,
+        status: .None,
+        bot_info_version: .None,
+        restriction_reason: .None,
+        bot_inline_placeholder: .None,
+        lang_code: .None,
+        emoji_status: .None,
+        usernames: .None,
+        stories_max_id: .None,
+        color: .None,
+        profile_color: .None,
+        bot_active_users: .None,
+        bot_verification_icon: .None,
+        send_paid_messages_stars: .None,
+        linked_community_id: .None,
+    })
+}
+
+priv fn make_test_channel(id: i64, access_hash: Option<i64>, is_min: bool) -> blueblood.tl.Chat {
+    .Channel(blueblood.tl.Channel {
+        creator: false,
+        left: false,
+        broadcast: true,
+        verified: false,
+        megagroup: false,
+        restricted: false,
+        signatures: false,
+        min: is_min,
+        scam: false,
+        has_link: false,
+        has_geo: false,
+        slowmode_enabled: false,
+        call_active: false,
+        call_not_empty: false,
+        fake: false,
+        gigagroup: false,
+        noforwards: false,
+        join_to_send: false,
+        join_request: false,
+        forum: false,
+        stories_hidden: false,
+        stories_hidden_min: false,
+        stories_unavailable: false,
+        signature_profiles: false,
+        autotranslation: false,
+        broadcast_messages_allowed: false,
+        monoforum: false,
+        forum_tabs: false,
+        in_news: false,
+        forum_sidebar: false,
+        id: id,
+        access_hash: access_hash,
+        title: "News",
+        username: .Some("news"),
+        photo: .ChatPhotoEmpty(blueblood.tl.ChatPhotoEmpty {}),
+        date: 1000,
+        restriction_reason: .None,
+        admin_rights: .None,
+        banned_rights: .None,
+        default_banned_rights: .None,
+        participants_count: .None,
+        usernames: .None,
+        stories_max_id: .None,
+        color: .None,
+        profile_color: .None,
+        emoji_status: .None,
+        level: .None,
+        subscription_until_date: .None,
+        bot_verification_icon: .None,
+        send_paid_messages_stars: .None,
+        linked_monoforum_id: .None,
+        linked_community_id: .None,
+        pinned_msg_id: .None,
+    })
+}
+
+priv fn make_test_basic_chat(id: i64) -> blueblood.tl.Chat {
+    .ChatData(blueblood.tl.ChatData {
+        creator: false,
+        left: false,
+        deactivated: false,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id: id,
+        title: "Group",
+        photo: .ChatPhotoEmpty(blueblood.tl.ChatPhotoEmpty {}),
+        participants_count: 3,
+        date: 1000,
+        version: 1,
+        migrated_to: .None,
+        admin_rights: .None,
+        default_banned_rights: .None,
+    })
+}
+
+priv fn make_test_message(id: i32, peer: blueblood.tl.Peer, date: i32, text: str) -> blueblood.tl.Message {
+    .MessageData(blueblood.tl.MessageData {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        silent: false,
+        post: false,
+        from_scheduled: false,
+        legacy: false,
+        edit_hide: false,
+        pinned: false,
+        noforwards: false,
+        invert_media: false,
+        offline: false,
+        video_processing_pending: false,
+        paid_suggested_post_stars: false,
+        paid_suggested_post_ton: false,
+        id: id,
+        from_id: .None,
+        from_boosts_applied: .None,
+        from_rank: .None,
+        peer_id: peer,
+        saved_peer_id: .None,
+        fwd_from: .None,
+        via_bot_id: .None,
+        via_business_bot_id: .None,
+        guestchat_via_from: .None,
+        reply_to: .None,
+        date: date,
+        message: text.clone(),
+        media: .None,
+        reply_markup: .None,
+        entities: .None,
+        views: .None,
+        forwards: .None,
+        replies: .None,
+        edit_date: .None,
+        post_author: .None,
+        grouped_id: .None,
+        reactions: .None,
+        restriction_reason: .None,
+        ttl_period: .None,
+        quick_reply_shortcut_id: .None,
+        effect: .None,
+        factcheck: .None,
+        report_delivery_until_date: .None,
+        paid_message_stars: .None,
+        suggested_post: .None,
+        schedule_repeat_period: .None,
+        summary_from_language: .None,
+        rich_message: .None,
+    })
+}
+
+priv fn make_test_dialog(peer: blueblood.tl.Peer, top_message: i32) -> blueblood.tl.Dialog {
+    .DialogData(blueblood.tl.DialogData {
+        pinned: false,
+        unread_mark: false,
+        view_forum_as_messages: false,
+        peer: peer,
+        top_message: top_message,
+        read_inbox_max_id: 0,
+        read_outbox_max_id: 0,
+        unread_count: 0,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        notify_settings: blueblood.tl.PeerNotifySettings {
+            show_previews: .None,
+            silent: .None,
+            mute_until: .None,
+            ios_sound: .None,
+            android_sound: .None,
+            other_sound: .None,
+            stories_muted: .None,
+            stories_hide_sender: .None,
+            stories_ios_sound: .None,
+            stories_android_sound: .None,
+            stories_other_sound: .None,
+        },
+        pts: .None,
+        draft: .None,
+        folder_id: .None,
+        ttl_period: .None,
+    })
+}
+
+priv fn make_test_account_password(has_password: bool, srp_id: Option<i64>, algo: Option<blueblood.tl.PasswordKdfAlgo>) -> blueblood.tl.AccountPassword {
+    blueblood.tl.AccountPassword {
+        has_recovery: false,
+        has_secure_values: false,
+        has_password: has_password,
+        current_algo: algo.clone(),
+        srp_B: if has_password { .Some(Vec.filled<u8>(256, 0x22)) } else { .None },
+        srp_id: srp_id,
+        hint: .Some("example-hint"),
+        email_unconfirmed_pattern: .None,
+        new_algo: .PasswordKdfAlgoUnknown(blueblood.tl.PasswordKdfAlgoUnknown {}),
+        new_secure_algo: .SecurePasswordKdfAlgoUnknown(blueblood.tl.SecurePasswordKdfAlgoUnknown {}),
+        secure_random: [],
+        pending_reset_date: .None,
+        login_email_pattern: .None,
+    }
+}
+
+priv fn reply_ok_bytes(move reply: std.sync.Sink<Result<Vec<u8>, InvokeError>>, move bytes: Vec<u8>) {
+    let _ = reply.try_send(.Ok(move bytes))
+    std.sync.Sink.release(move reply)
+}
+
+priv fn reply_err_bytes(move reply: std.sync.Sink<Result<Vec<u8>, InvokeError>>, move err: InvokeError) {
+    let _ = reply.try_send(.Err(move err))
+    std.sync.Sink.release(move reply)
+}
+
+priv fn reply_ok_unit(move reply: std.sync.Sink<Result<(), InvokeError>>) {
+    let _ = reply.try_send(.Ok(()))
+    std.sync.Sink.release(move reply)
+}
+
+// ============================================================================
+// 1. PeerCache tests
+// ============================================================================
+
+test "PeerCache enforces min-protection, upgrades min to full, and resolves InputPeer" {
+    provide { std.sys.Random.Live } {
+        let cache = PeerCache.new()?
+        let ukey = PeerKey { kind: .User, id: 42 }
+
+        // Insert a min hash first.
+        assert cache.insert(PeerHash { key: ukey, access_hash: 111, min: true })
+        assert cache.get(ukey) == .Some(PeerHash { key: ukey, access_hash: 111, min: true })
+
+        assert (try cache.input_peer(ukey)) is .Err(.MissingPeer { .. })
+        let minimal = PeerKey { kind: .Channel, id: 99 }
+        assert cache.insert(PeerHash { key: minimal, access_hash: 33, min: true })
+        assert (try cache.input_peer(minimal)) is .Err(.MissingPeer { .. })
+        assert (try cache.input_channel(99)) is .Err(.MissingPeer { .. })
+
+        // Upgrade min -> full succeeds.
+        assert cache.insert(PeerHash { key: ukey, access_hash: 999, min: false })
+        assert cache.get(ukey) == .Some(PeerHash { key: ukey, access_hash: 999, min: false })
+
+        // Identical re-insert returns false (no redundant persistence).
+        assert !cache.insert(PeerHash { key: ukey, access_hash: 999, min: false })
+
+        // CRITICAL: min=true MUST NOT clobber full hash!
+        assert !cache.insert(PeerHash { key: ukey, access_hash: 777, min: true })
+        assert cache.get(ukey) == .Some(PeerHash { key: ukey, access_hash: 999, min: false })
+
+        // Ingest users & chats; verify min-protection holds through ingest_users too.
+        let user_changes = cache.ingest_users([
+            make_test_user(42, .Some(12345), true),
+            make_test_user(43, .Some(54321), false),
+            .UserEmpty(blueblood.tl.UserEmpty { id: 44 }),
+        ])
+        assert user_changes.len() == 1
+        assert user_changes[0] == PeerHash { key: PeerKey { kind: .User, id: 43 }, access_hash: 54321, min: false }
+        assert cache.get(ukey) == .Some(PeerHash { key: ukey, access_hash: 999, min: false })
+
+        let chat_changes = cache.ingest_chats([
+            make_test_basic_chat(10),
+            make_test_channel(200, .Some(8888), false),
+            make_test_channel(200, .Some(1111), true),
+            .ChannelForbidden(blueblood.tl.ChannelForbidden {
+                broadcast: true, megagroup: false, monoforum: false,
+                id: 201, access_hash: 9999, title: "Ban", until_date: .None,
+            }),
+            .ChatEmpty(blueblood.tl.ChatEmpty { id: 202 }),
+        ])
+        assert chat_changes.len() == 3
+
+        // Basic chat needs no cached access hash.
+        let uncached_chat = cache.input_peer(PeerKey { kind: .Chat, id: 777 })?
+        assert uncached_chat is .InputPeerChat(pc) && pc.chat_id == 777
+
+        // Cached user and channel resolve cleanly.
+        let iu = cache.input_peer(ukey)?
+        assert iu is .InputPeerUser(d) && d.user_id == 42 && d.access_hash == 999
+        let ic = cache.input_channel(200)?
+        assert ic is .InputChannelData(d) && d.channel_id == 200 && d.access_hash == 8888
+        let ip = cache.input_peer(PeerKey { kind: .Channel, id: 201 })?
+        assert ip is .InputPeerChannel(d) && d.channel_id == 201 && d.access_hash == 9999
+
+        // Missing user/channel fails with MissingPeer.
+        let miss_u = try cache.input_peer(PeerKey { kind: .User, id: 9999 })
+        assert miss_u is .Err(.MissingPeer { key }) && key == PeerKey { kind: .User, id: 9999 }
+        let miss_c = try cache.input_channel(9999)
+        assert miss_c is .Err(.MissingPeer { key }) && key == PeerKey { kind: .Channel, id: 9999 }
+
+        // A saved session can't demote a full hash either, whatever order it lists them in.
+        let full = PeerHash { key: ukey, access_hash: 999, min: false }
+        let restored = PeerCache.from_entries([full, PeerHash { key: ukey, access_hash: 1, min: true }])?
+        assert restored.get(ukey) == .Some(PeerHash { key: ukey, access_hash: 999, min: false })
+    }
+}
+
+// ============================================================================
+// 2. UpdateTracker tests
+// ============================================================================
+
+test "difference pages retain channel gaps and deliver independent updates" {
+    provide { std.sys.Random.Live } {
+        let t = UpdateTracker.from_state(UpdateState {
+            pts: 0, qts: 0, date: 0, seq: 0, channels: [ChannelPts { channel_id: 5, pts: 10 }],
+        })?
+        assert !t.is_initialized()
+        let result = t.apply_difference(.UpdatesDifferenceData(blueblood.tl.UpdatesDifferenceData {
+            new_messages: [], new_encrypted_messages: [], users: [], chats: [],
+            other_updates: [
+                .UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+                    channel_id: 5, pts: 13, pts_count: 1, messages: [1],
+                }),
+                .UpdateChannelTooLong(blueblood.tl.UpdateChannelTooLong { channel_id: 6, pts: .Some(40) }),
+                .UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+                    channel_id: 7, pts: 4, pts_count: 1, messages: [2],
+                }),
+            ],
+            state: blueblood.tl.UpdatesState { pts: 42, qts: 0, date: 1010, seq: 26, unread_count: 0 },
+        }))
+        assert result is .Done { updates, .. } && updates.len() == 1
+        assert t.channel_gaps.contains(5) && t.channel_gaps.contains(6)
+        assert t.channel_pts(5) == .Some(10) && t.channel_pts(7) == .Some(4)
+    }
+}
+
+test "UpdateTracker enforces common pts, qts, seq, channel pts, duplicates, gaps, and at-least-once checkpoints" {
+    provide { std.sys.Random.Live } {
+        let tracker = UpdateTracker.from_state(UpdateState {
+            pts: 10,
+            qts: 5,
+            date: 1000,
+            seq: 20,
+            channels: [ChannelPts { channel_id: 500, pts: 30 }],
+        })?
+
+        // Exact common pts match via UpdateShortMessage (10 + 1 == 11).
+        let a1 = tracker.apply_updates(.UpdateShortMessage(blueblood.tl.UpdateShortMessage {
+            out: false, mentioned: false, media_unread: false, silent: false,
+            id: 1, user_id: 7, message: "hi", pts: 11, pts_count: 1, date: 1001,
+            fwd_from: .None, via_bot_id: .None, reply_to: .None, entities: .None, ttl_period: .None,
+        }))
+        assert a1 is .Deliver { updates, new_state } && updates.len() == 1 && new_state.pts == 11 && new_state.date == 1001
+        // At-least-once: committed_state has NOT moved yet!
+        assert tracker.committed_state().pts == 10
+        let cp1 = tracker.commit_checkpoint()
+        assert cp1.pts == 11 && tracker.committed_state().pts == 11
+
+        // Duplicate common pts (11 <= 11 with pts_count=1 -> Duplicate).
+        let dup = tracker.apply_updates(.UpdateShortMessage(blueblood.tl.UpdateShortMessage {
+            out: false, mentioned: false, media_unread: false, silent: false,
+            id: 1, user_id: 7, message: "hi", pts: 11, pts_count: 1, date: 1001,
+            fwd_from: .None, via_bot_id: .None, reply_to: .None, entities: .None, ttl_period: .None,
+        }))
+        assert dup is .Duplicate
+
+        // Exact qts match (5 + 1 == 6) and seq match (20 + 1 == 21) via UpdatesData.
+        let qts_upd = blueblood.tl.Update.UpdateBotStopped(blueblood.tl.UpdateBotStopped {
+            user_id: 7, date: 1002, stopped: true, qts: 6,
+        })
+        let a2 = tracker.apply_updates(.UpdatesData(blueblood.tl.UpdatesData {
+            updates: [move qts_upd], users: [], chats: [], date: 1002, seq: 21,
+        }))
+        assert a2 is .Deliver { new_state, .. } && new_state.qts == 6 && new_state.seq == 21
+
+        // UpdatesCombined exact seq_start (21 + 1 == 22, seq = 24) + channel pts (30 + 2 == 32).
+        let ch_upd = blueblood.tl.Update.UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+            channel_id: 500, messages: [1, 2], pts: 32, pts_count: 2,
+        })
+        let a3 = tracker.apply_updates(.UpdatesCombined(blueblood.tl.UpdatesCombined {
+            updates: [move ch_upd], users: [], chats: [], date: 1003, seq_start: 22, seq: 24,
+        }))
+        assert a3 is .Deliver { new_state, .. } && new_state.seq == 24
+        assert tracker.channel_pts(500) == .Some(32)
+        let _ = tracker.commit_checkpoint()
+        assert tracker.committed_state().seq == 24
+
+        // Channel duplicate (32 with pts_count=1 -> Duplicate).
+        let ch_dup = blueblood.tl.Update.UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+            channel_id: 500, messages: [1], pts: 32, pts_count: 1,
+        })
+        assert tracker.apply_updates(.UpdateShort(blueblood.tl.UpdateShort { update: move ch_dup, date: 1003 })) is .Duplicate
+
+        // Channel gap (32 + 1 < 35 -> NeedChannelDifference at pts=32, channel pts does NOT advance!).
+        let ch_gap = blueblood.tl.Update.UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+            channel_id: 500, messages: [9], pts: 35, pts_count: 1,
+        })
+        let a4 = tracker.apply_updates(.UpdateShort(blueblood.tl.UpdateShort { update: move ch_gap, date: 1004 }))
+        assert a4 is .NeedChannelDifference { channel_id: 500, pts: 32 }
+        assert tracker.channel_gaps.contains(500)
+        assert tracker.channel_pts(500) == .Some(32)
+
+        // Resolve channel gap via multi-page UpdatesChannelDifference (final: false -> More, final: true -> Done).
+        let cd1 = tracker.apply_channel_difference(500, .UpdatesChannelDifferenceData(blueblood.tl.UpdatesChannelDifferenceData {
+            final: false, pts: 34, timeout: .None,
+            new_messages: [make_test_message(9, .PeerChannel(blueblood.tl.PeerChannel { channel_id: 500 }), 1004, "c1")],
+            other_updates: [], chats: [], users: [],
+        }))
+        assert cd1 is .More { updates, next_pts: 34 } && updates.len() == 1
+        assert tracker.channel_gaps.contains(500)
+        // Checkpoint MUST NOT advance channel 500 while channel gap is still open!
+        let mid_cp = tracker.commit_checkpoint()
+        assert mid_cp.channels.len() == 1 && mid_cp.channels[0] == ChannelPts { channel_id: 500, pts: 32 }
+
+        let cd2 = tracker.apply_channel_difference(500, .UpdatesChannelDifferenceEmpty(blueblood.tl.UpdatesChannelDifferenceEmpty {
+            final: true, pts: 35, timeout: .None,
+        }))
+        assert cd2 is .Done { new_pts: 35, .. }
+        assert !tracker.channel_gaps.contains(500)
+        let done_cp = tracker.commit_checkpoint()
+        assert done_cp.channels[0] == ChannelPts { channel_id: 500, pts: 35 }
+
+        // Common pts gap (11 + 1 < 15 -> NeedDifference at pts=11, live pts stays 11).
+        let a5 = tracker.apply_updates(.UpdateShortMessage(blueblood.tl.UpdateShortMessage {
+            out: false, mentioned: false, media_unread: false, silent: false,
+            id: 2, user_id: 7, message: "jumped", pts: 15, pts_count: 1, date: 1010,
+            fwd_from: .None, via_bot_id: .None, reply_to: .None, entities: .None, ttl_period: .None,
+        }))
+        assert a5 is .NeedDifference { pts: 11, date: 1003, qts: 6 }
+        assert tracker.common_gap
+        assert tracker.state().pts == 11
+
+        let d1 = tracker.apply_difference(.UpdatesDifferenceSlice(blueblood.tl.UpdatesDifferenceSlice {
+            new_messages: [make_test_message(12, .PeerUser(blueblood.tl.PeerUser { user_id: 7 }), 1005, "s1")],
+            new_encrypted_messages: [], other_updates: [], chats: [], users: [],
+            intermediate_state: blueblood.tl.UpdatesState { pts: 13, qts: 6, date: 1005, seq: 25, unread_count: 1 },
+        }))
+        assert d1 is .More { updates, next_pts: 13, next_date: 1005, next_qts: 6 } && updates.len() == 1
+        // While DifferenceSlice is still in flight, common_gap is still true so checkpoint stays at 11!
+        assert tracker.commit_checkpoint().pts == 11
+
+        let d2 = tracker.apply_difference(.UpdatesDifferenceData(blueblood.tl.UpdatesDifferenceData {
+            new_messages: [make_test_message(15, .PeerUser(blueblood.tl.PeerUser { user_id: 7 }), 1010, "s2")],
+            new_encrypted_messages: [], other_updates: [], chats: [], users: [],
+            state: blueblood.tl.UpdatesState { pts: 15, qts: 7, date: 1010, seq: 26, unread_count: 0 },
+        }))
+        assert d2 is .Done { updates, new_state } && updates.len() == 1 && new_state.pts == 15 && new_state.qts == 7
+        assert !tracker.common_gap
+        assert tracker.commit_checkpoint().pts == 15
+
+        // DifferenceTooLong resets pts cleanly.
+        let tl = tracker.apply_difference(.UpdatesDifferenceTooLong(blueblood.tl.UpdatesDifferenceTooLong { pts: 999 }))
+        assert tl is .TooLong { new_pts: 999 }
+        assert tracker.state().pts == 999
+
+        // An undecodable payload is a gap, never a fatal error.
+        assert (try decode_tl_updates([0xde, 0xad, 0xbe, 0xef])).is_err()
+        let bad = tracker.on_decode_error()
+        assert bad is .NeedDifference { pts: 999, .. }
+        assert tracker.common_gap
+    }
+}
+
+// ============================================================================
+// 3. Pure UploadPlan & DownloadPlan tests
+// ============================================================================
+
+test "UploadPlan rejects oversized lengths without wrapping" {
+    assert (try UploadPlan.with_id(1, std.u64.MAX, 1024)) is .Err(.InvalidState { .. })
+}
+
+test "UploadPlan handles <=10 MiB small vs >10 MiB big boundary and exact part slices" {
+    // Exactly 10 MiB is NOT big (<= 10 MiB uses upload.saveFilePart).
+    let exact_10m = UploadPlan.with_id(77, BIG_FILE_THRESHOLD, MAX_UPLOAD_PART_SIZE)?
+    assert !exact_10m.is_big
+    assert exact_10m.total_parts == 20
+    assert exact_10m.part(19) == .Some(UploadPart { index: 19, offset: 19 * MAX_UPLOAD_PART_SIZE, len: MAX_UPLOAD_PART_SIZE })
+
+    // 10 MiB + 1 byte IS big (> 10 MiB uses upload.saveBigFilePart).
+    let over_10m = UploadPlan.with_id(88, BIG_FILE_THRESHOLD + 1, MAX_UPLOAD_PART_SIZE)?
+    assert over_10m.is_big
+    assert over_10m.total_parts == 21
+    assert over_10m.part(20) == .Some(UploadPart { index: 20, offset: BIG_FILE_THRESHOLD, len: 1 })
+
+    // Exact byte slice verification with 1 KiB parts.
+    let small = UploadPlan.with_id(99, 2500, 1024)?
+    assert !small.is_big && small.total_parts == 3
+    let data = Vec.filled<u8>(2500, 0x33)
+    data[0] = 0xaa
+    data[1024] = 0xbb
+    data[2048] = 0xcc
+    let s0 = small.slice_for(data, 0)?
+    let s1 = small.slice_for(data, 1)?
+    let s2 = small.slice_for(data, 2)?
+    assert s0.len() == 1024 && s0[0] == 0xaa
+    assert s1.len() == 1024 && s1[0] == 0xbb
+    assert s2.len() == 452 && s2[0] == 0xcc
+
+    // Rejects non-divisor part size and >4000 parts.
+    assert (try UploadPlan.with_id(1, 4096, 3072)) is .Err(.InvalidState { .. })
+    assert (try UploadPlan.with_id(1, 4001 * MAX_UPLOAD_PART_SIZE, MAX_UPLOAD_PART_SIZE)) is .Err(.InvalidState { .. })
+}
+
+test "DownloadPlan enforces 4 KiB alignment and never crosses a 1 MiB boundary" {
+    let plan = DownloadPlan.new(DEFAULT_DOWNLOAD_CHUNK, 4 * DOWNLOAD_BOUNDARY)?
+
+    // Starting 16 KiB before the 1 MiB boundary MUST clamp limit to 16 KiB!
+    let near = DOWNLOAD_BOUNDARY - 16_384
+    let chunks: Vec<DownloadChunk> = []
+    let at = near
+    while chunks.len() < 3 {
+        let .Some(ch) = plan.next_chunk(at)? else { break }
+        chunks.push(ch)
+        at += ch.limit.to_u64()
+    }
+    assert chunks.len() == 3
+    assert chunks[0] == DownloadChunk { offset: near, limit: 16_384 }
+    assert chunks[1] == DownloadChunk { offset: DOWNLOAD_BOUNDARY, limit: DEFAULT_DOWNLOAD_CHUNK.to_i32() }
+    assert chunks[2] == DownloadChunk { offset: DOWNLOAD_BOUNDARY + DEFAULT_DOWNLOAD_CHUNK, limit: DEFAULT_DOWNLOAD_CHUNK.to_i32() }
+
+    // Verify invariant across every chunk: 4 KiB aligned and same 1 MiB bucket.
+    for ch in chunks {
+        assert ch.offset % DOWNLOAD_ALIGN == 0
+        assert ch.limit.to_u64() % DOWNLOAD_ALIGN == 0
+        let last_byte = ch.offset + ch.limit.to_u64() - 1
+        assert (ch.offset / DOWNLOAD_BOUNDARY) == (last_byte / DOWNLOAD_BOUNDARY)
+    }
+
+    // Rejects unaligned chunk size or unaligned offset.
+    assert (try DownloadPlan.new(1000, 10_000)) is .Err(.InvalidState { .. })
+    assert (try plan.next_chunk(123)) is .Err(.InvalidState { .. })
+}
+
+// ============================================================================
+// 4. Client end-to-end deterministic tests over forked fake Command server
+// ============================================================================
+
+test "Client.request_login_code handles PhoneMigrate -> SetHome retry, sign_in handles PasswordRequired, and bot_sign_in migrates" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.new()?
+        let updates = UpdateTracker.new()?
+        let cmd_ch = std.sync.Channel.new<Command>(16)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let set_homes: Vec<(i32, i64)> = []
+                let send_code_targets: Vec<Target> = []
+                let bot_targets: Vec<Target> = []
+                let saw_logout = false
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .SetHome { dc_id, user_id, reply } => {
+                            assert dc_id > 0
+                            set_homes.push((dc_id, user_id))
+                            reply_ok_unit(move reply)
+                        }
+                        .LogOut { reply } => {
+                            saw_logout = true
+                            reply_ok_unit(move reply)
+                        }
+                        .SavePeers { .. } | .SaveUpdateState { .. } | .UpdateEndpoints { .. } => {}
+                        .ExportAuth { reply, .. } => reply_ok_unit(move reply)
+                        .Invoke { job } => {
+                            let Job { target, replay, body, reply } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_AuthSendCode {
+                                assert replay == .Once
+                                send_code_targets.push(target)
+                                if send_code_targets.len() == 1 {
+                                    reply_err_bytes(move reply, .Rpc { error: .PhoneMigrate { dc: 4u32 } })
+                                } else {
+                                    let out = std.bytes.Bytes.new()
+                                    let sent = blueblood.tl.AuthSentCode.AuthSentCodeData(blueblood.tl.AuthSentCodeData {
+                                        r#type: .AuthSentCodeTypeApp(blueblood.tl.AuthSentCodeTypeApp { length: 5 }),
+                                        phone_code_hash: "hash-dc4",
+                                        next_type: .None,
+                                        timeout: .Some(60),
+                                    })
+                                    let _ = try blueblood.tl.AuthSendCode.encode_result(sent, mut out)
+                                    reply_ok_bytes(move reply, out.into_vec())
+                                }
+                            } else if cid == blueblood.tl.CID_AuthSignIn {
+                                reply_err_bytes(move reply, .Rpc { error: .Other { code: 401, message: "SESSION_PASSWORD_NEEDED" } })
+                            } else if cid == blueblood.tl.CID_AuthImportBotAuthorization {
+                                bot_targets.push(target)
+                                if bot_targets.len() == 1 {
+                                    reply_err_bytes(move reply, .Rpc { error: .NetworkMigrate { dc: 2 } })
+                                } else {
+                                    let out = std.bytes.Bytes.new()
+                                    let auth = blueblood.tl.AuthAuthorization.AuthAuthorizationData(blueblood.tl.AuthAuthorizationData {
+                                        setup_password_required: false,
+                                        otherwise_relogin_days: .None,
+                                        tmp_sessions: .None,
+                                        future_auth_token: .None,
+                                        user: make_test_user(555, .Some(7777), false),
+                                    })
+                                    let _ = try blueblood.tl.AuthImportBotAuthorization.encode_result(auth, mut out)
+                                    reply_ok_bytes(move reply, out.into_vec())
+                                }
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (set_homes, send_code_targets, bot_targets, saw_logout)
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+            let token = client.request_login_code("+15550001111")?
+            assert token == LoginToken { phone: "+15550001111", phone_code_hash: "hash-dc4" }
+            assert client.known_home_dc() == 4
+
+            let outcome = client.sign_in(token, "12345")?
+            assert outcome == .PasswordRequired
+
+            let bot_uid = client.bot_sign_in("555:TOKEN")?
+            assert bot_uid == 555
+            assert client.known_home_dc() == 2
+            assert client.peers.get(PeerKey { kind: .User, id: 555 }) == .Some(PeerHash {
+                key: PeerKey { kind: .User, id: 555 },
+                access_hash: 7777,
+                min: false,
+            })
+
+            client.log_out()?
+            Client.close(move client)
+
+            let (set_homes, send_code_targets, bot_targets, saw_logout) = std.tasks.Task.join_ok(move srv)
+            assert send_code_targets == [.Home, .Dc { id: 4 }]
+            assert bot_targets == [.Home, .Dc { id: 2 }]
+            assert set_homes == [(4, 0), (2, 0), (2, 555)]
+            assert saw_logout
+        }
+    }
+}
+
+test "DialogIter and MessageIter paginate across multiple pages and ingest peers via SavePeers" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.new()?
+        let updates = UpdateTracker.new()?
+        let cmd_ch = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let dialog_offsets: Vec<(i32, i32, i64)> = []
+                let history_offsets: Vec<i32> = []
+                let saved_peers_total: u64 = 0
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .SavePeers { items } => { saved_peers_total += items.len() }
+                        .SaveUpdateState { .. } | .UpdateEndpoints { .. } => {}
+                        .SetHome { dc_id, reply, .. } => {
+                            assert dc_id > 0
+                            reply_ok_unit(move reply)
+                        }
+                        .ExportAuth { reply, .. } | .LogOut { reply } => reply_ok_unit(move reply)
+                        .Invoke { job } => {
+                            let Job { body, reply, .. } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_MessagesGetDialogs {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.MessagesGetDialogs.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                let peer_id_tag: i64 = match req.offset_peer.view() {
+                                    .InputPeerEmpty(_) => 0
+                                    .InputPeerUser(u) => u.user_id
+                                    .InputPeerChannel(ch) => ch.channel_id
+                                    .InputPeerChat(ch) => ch.chat_id
+                                    _ => -1
+                                }
+                                assert req.exclude_pinned == !dialog_offsets.is_empty()
+                                dialog_offsets.push((req.offset_date, req.offset_id, peer_id_tag))
+                                let out = std.bytes.Bytes.new()
+                                if dialog_offsets.len() == 1 {
+                                    let p1 = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 10 })
+                                    let p2 = blueblood.tl.Peer.PeerChannel(blueblood.tl.PeerChannel { channel_id: 20 })
+                                    let slice = blueblood.tl.MessagesDialogs.MessagesDialogsSlice(blueblood.tl.MessagesDialogsSlice {
+                                        count: 3,
+                                        dialogs: [make_test_dialog(p1, 100), make_test_dialog(p2, 200)],
+                                        messages: [
+                                            make_test_message(100, p1, 5000, "m1"),
+                                            make_test_message(200, p2, 4000, "m2"),
+                                        ],
+                                        chats: [make_test_channel(20, .Some(2020), false)],
+                                        users: [make_test_user(10, .Some(1010), false)],
+                                    })
+                                    let _ = try blueblood.tl.MessagesGetDialogs.encode_result(slice, mut out)
+                                } else {
+                                    let p3 = blueblood.tl.Peer.PeerChat(blueblood.tl.PeerChat { chat_id: 30 })
+                                    let data = blueblood.tl.MessagesDialogs.MessagesDialogsData(blueblood.tl.MessagesDialogsData {
+                                        dialogs: [make_test_dialog(p3, 300)],
+                                        messages: [make_test_message(300, p3, 3000, "m3")],
+                                        chats: [make_test_basic_chat(30)],
+                                        users: [],
+                                    })
+                                    let _ = try blueblood.tl.MessagesGetDialogs.encode_result(data, mut out)
+                                }
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_MessagesGetHistory {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.MessagesGetHistory.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                history_offsets.push(req.offset_id)
+                                let out = std.bytes.Bytes.new()
+                                let p = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 10 })
+                                if history_offsets.len() == 1 {
+                                    let slice = blueblood.tl.MessagesMessages.MessagesMessagesSlice(blueblood.tl.MessagesMessagesSlice {
+                                        inexact: false, count: 3, next_rate: .None, offset_id_offset: .None, search_flood: .None,
+                                        messages: [
+                                            make_test_message(30, p, 6000, "newest"),
+                                            make_test_message(20, p, 5500, "middle"),
+                                        ],
+                                        topics: [], chats: [], users: [],
+                                    })
+                                    let _ = try blueblood.tl.MessagesGetHistory.encode_result(slice, mut out)
+                                } else {
+                                    let data = blueblood.tl.MessagesMessages.MessagesMessagesData(blueblood.tl.MessagesMessagesData {
+                                        messages: [make_test_message(10, p, 5000, "oldest")],
+                                        topics: [], chats: [], users: [],
+                                    })
+                                    let _ = try blueblood.tl.MessagesGetHistory.encode_result(data, mut out)
+                                }
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (dialog_offsets, history_offsets, saved_peers_total)
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            // Paginate all 3 dialogs across 2 pages.
+            let dit = client.iter_dialogs(.None)
+            let top_ids: Vec<i32> = []
+            while dit.next(mut client)? is .Some(d) {
+                if d is .DialogData(dd) { top_ids.push(dd.top_message) }
+            }
+            assert top_ids == [100, 200, 300]
+
+            // Paginate history for user 10 (already ingested by DialogIter!).
+            let mit = client.iter_messages(PeerKey { kind: .User, id: 10 }, .None)
+            let msg_ids: Vec<i32> = []
+            while mit.next(mut client)? is .Some(m) {
+                if m is .MessageData(md) { msg_ids.push(md.id) }
+            }
+            assert msg_ids == [30, 20, 10]
+            Client.close(move client)
+
+            let (dialog_offsets, history_offsets, saved_peers_total) = std.tasks.Task.join_ok(move srv)
+            assert dialog_offsets == [(0, 0, 0), (4000, 200, 20)]
+            assert history_offsets == [0, 20]
+            assert saved_peers_total == 3
+        }
+    }
+}
+
+test "Client.send_message uses safe replay and delete_messages/read_history route channel vs basic chat" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.from_entries([
+            PeerHash { key: PeerKey { kind: .Channel, id: 800 }, access_hash: 4242, min: false },
+        ])?
+        let updates = UpdateTracker.from_state(UpdateState { pts: 11, qts: 0, date: 1900, seq: 0, channels: [] })?
+        let cmd_ch = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let send_random_ids: Vec<i64> = []
+                let send_replays: Vec<Replay> = []
+                let saw_channel_delete = false
+                let saw_messages_delete = false
+                let saw_channel_read = false
+                let saw_messages_read = false
+                let saw_edit = false
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .SavePeers { .. } | .SaveUpdateState { .. } | .UpdateEndpoints { .. } => {}
+                        .SetHome { dc_id, reply, .. } => {
+                            assert dc_id > 0
+                            reply_ok_unit(move reply)
+                        }
+                        .ExportAuth { reply, .. } | .LogOut { reply } => reply_ok_unit(move reply)
+                        .Invoke { job } => {
+                            let Job { replay, body, reply, .. } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_MessagesSendMessage {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.MessagesSendMessage.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                send_random_ids.push(req.random_id)
+                                send_replays.push(replay)
+                                let out = std.bytes.Bytes.new()
+                                let res = blueblood.tl.Updates.UpdateShortSentMessage(blueblood.tl.UpdateShortSentMessage {
+                                    out: true, id: 77, pts: 12, pts_count: 1, date: 2000,
+                                    media: .None, entities: .None, ttl_period: .None,
+                                })
+                                let _ = try blueblood.tl.MessagesSendMessage.encode_result(res, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_MessagesEditMessage {
+                                assert replay == .Safe
+                                saw_edit = true
+                                let out = std.bytes.Bytes.new()
+                                let res = blueblood.tl.Updates.UpdatesData(blueblood.tl.UpdatesData {
+                                    updates: [], users: [], chats: [], date: 2001, seq: 0,
+                                })
+                                let _ = try blueblood.tl.MessagesEditMessage.encode_result(res, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_ChannelsDeleteMessages {
+                                saw_channel_delete = true
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.ChannelsDeleteMessages.encode_result(
+                                    blueblood.tl.MessagesAffectedMessages { pts: 50, pts_count: 2 },
+                                    mut out,
+                                )
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_MessagesDeleteMessages {
+                                saw_messages_delete = true
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.MessagesDeleteMessages.encode_result(
+                                    blueblood.tl.MessagesAffectedMessages { pts: 15, pts_count: 3 },
+                                    mut out,
+                                )
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_ChannelsReadHistory {
+                                saw_channel_read = true
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.ChannelsReadHistory.encode_result(true, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_MessagesReadHistory {
+                                saw_messages_read = true
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.MessagesReadHistory.encode_result(
+                                    blueblood.tl.MessagesAffectedMessages { pts: 16, pts_count: 0 },
+                                    mut out,
+                                )
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (send_random_ids, send_replays, saw_edit, saw_channel_delete, saw_messages_delete, saw_channel_read, saw_messages_read)
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            let sent = client.send_message(PeerKey { kind: .Chat, id: 5 }, "hello world")?
+            assert client.updates.state().pts == 12
+            assert sent is .UpdateShortSentMessage(s) && s.id == 77
+
+            let _ = client.edit_message(PeerKey { kind: .Chat, id: 5 }, 77, "edited")?
+            assert client.updates.state().date == 2001
+            assert client.delete_messages(PeerKey { kind: .Channel, id: 800 }, [1, 2], true)? == 2
+            assert client.delete_messages(PeerKey { kind: .Chat, id: 5 }, [3, 4, 5], true)? == 3
+            client.read_history(PeerKey { kind: .Channel, id: 800 }, 99)?
+            client.read_history(PeerKey { kind: .Chat, id: 5 }, 77)?
+            Client.close(move client)
+
+            let (rids, replays, saw_edit, ch_del, msg_del, ch_read, msg_read) = std.tasks.Task.join_ok(move srv)
+            assert rids.len() == 1
+            assert replays == [.Safe]
+            assert saw_edit && ch_del && msg_del && ch_read && msg_read
+        }
+    }
+}
+
+test "Client.upload_with_plan streams small and big files with stable file_id across transient retries" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live, LibCrypto } {
+        let peers = PeerCache.new()?
+        let updates = UpdateTracker.new()?
+        let cmd_ch = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let small_parts: Vec<(i64, i32, u64)> = []
+                let big_parts: Vec<(i64, i32, i32, u64)> = []
+                let dropped_once = false
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .SetHome { dc_id, reply, .. } => {
+                            assert dc_id > 0
+                            reply_ok_unit(move reply)
+                        }
+                        .ExportAuth { reply, .. } | .LogOut { reply } => reply_ok_unit(move reply)
+                        .SavePeers { .. } | .SaveUpdateState { .. } | .UpdateEndpoints { .. } => {}
+                        .Invoke { job } => {
+                            let Job { body, reply, .. } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_UploadSaveFilePart {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.UploadSaveFilePart.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                small_parts.push((req.file_id, req.file_part, req.bytes.len()))
+                                if req.file_part == 1 && !dropped_once {
+                                    dropped_once = true
+                                    reply_err_bytes(move reply, .Dropped { sent: true })
+                                } else {
+                                    let out = std.bytes.Bytes.new()
+                                    let _ = try blueblood.tl.UploadSaveFilePart.encode_result(true, mut out)
+                                    reply_ok_bytes(move reply, out.into_vec())
+                                }
+                            } else if cid == blueblood.tl.CID_UploadSaveBigFilePart {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.UploadSaveBigFilePart.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                big_parts.push((req.file_id, req.file_part, req.file_total_parts, req.bytes.len()))
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.UploadSaveBigFilePart.encode_result(true, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (small_parts, big_parts)
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            // Small upload with 1 KiB parts + transient drop on part 1 (file_id stays 777).
+            let payload = Vec.filled<u8>(2500, 0x55)
+            let plan = UploadPlan.with_id(777, payload.len(), 1024)?
+            let uploaded = client.upload_with_plan("hello.bin", payload, plan, "d41d8cd98f00b204e9800998ecf8427e")?
+            assert uploaded is .InputFileData(f) && f.id == 777 && f.parts == 3 && f.name == "hello.bin" && f.md5_checksum == "d41d8cd98f00b204e9800998ecf8427e"
+
+            // Big upload path (force is_big plan to exercise UploadSaveBigFilePart without allocating >10 MiB).
+            let big_plan = UploadPlan { file_id: 888, total_bytes: 2048, part_size: 1024, total_parts: 2, is_big: true }
+            let big_payload = Vec.filled<u8>(2048, 0x66)
+            let big_up = client.upload_with_plan("big.bin", big_payload, big_plan, "")?
+            assert big_up is .InputFileBig(b) && b.id == 888 && b.parts == 2 && b.name == "big.bin"
+
+            let sample: Vec<u8> = [1, 2, 3, 4]
+            let expected_md5 = md5_hex(sample)?
+            let res = client.upload_bytes("s.bin", sample)?
+            assert res is .InputFileData(d) && d.md5_checksum == expected_md5 && d.parts == 1
+            Client.close(move client)
+
+            let (small_parts, big_parts) = std.tasks.Task.join_ok(move srv)
+            // Part 1 was attempted twice with the exact same file_id=777!
+            assert small_parts.len() >= 4
+            assert small_parts[0] == (777, 0, 1024)
+            assert small_parts[1] == (777, 1, 1024)
+            assert small_parts[2] == (777, 1, 1024)
+            assert small_parts[3] == (777, 2, 452)
+            assert big_parts == [(888, 0, 2, 1024), (888, 1, 2, 1024)]
+        }
+    }
+}
+
+test "Client.get_config, resolve_username, init_updates, catch_up, and process_notice coordinate pool commands" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.new()?
+        let updates = UpdateTracker.new()?
+        let cmd_ch = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let updated_endpoints: Vec<DcEndpoint> = []
+                let saved_states: Vec<UpdateState> = []
+                let diff_calls: u64 = 0
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .UpdateEndpoints { endpoints } => {
+                            for ep in move endpoints { updated_endpoints.push(move ep) }
+                        }
+                        .SaveUpdateState { state } => { saved_states.push(state) }
+                        .SavePeers { .. } => {}
+                        .SetHome { dc_id, reply, .. } => {
+                            assert dc_id > 0
+                            reply_ok_unit(move reply)
+                        }
+                        .ExportAuth { reply, .. } | .LogOut { reply } => reply_ok_unit(move reply)
+                        .Invoke { job } => {
+                            let Job { body, reply, .. } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_HelpGetConfig {
+                                let cfg = blueblood.tl.Config {
+                                    default_p2p_contacts: false, preload_featured_stickers: false,
+                                    revoke_pm_inbox: false, blocked_mode: false, force_try_ipv6: false,
+                                    date: 1000, expires: 2000, test_mode: false, this_dc: 2,
+                                    dc_options: [
+                                        blueblood.tl.DcOption {
+                                            ipv6: false, media_only: false, tcpo_only: false, cdn: false,
+                                            static: true, this_port_only: false, id: 2,
+                                            ip_address: "149.154.167.50", port: 443, secret: .None,
+                                        },
+                                        blueblood.tl.DcOption {
+                                            ipv6: false, media_only: false, tcpo_only: false, cdn: true,
+                                            static: false, this_port_only: false, id: 203,
+                                            ip_address: "1.2.3.4", port: 443, secret: .None,
+                                        },
+                                    ],
+                                    dc_txt_domain_name: "apv3.stel.com", chat_size_max: 200, megagroup_size_max: 200000,
+                                    forwarded_count_max: 100, online_update_period_ms: 210000, offline_blur_timeout_ms: 5000,
+                                    offline_idle_timeout_ms: 30000, online_cloud_timeout_ms: 300000, notify_cloud_delay_ms: 30000,
+                                    notify_default_delay_ms: 1500, push_chat_period_ms: 60000, push_chat_limit: 2,
+                                    edit_time_limit: 172800, revoke_time_limit: 172800, revoke_pm_time_limit: 172800,
+                                    rating_e_decay: 2419200, stickers_recent_limit: 200, channels_read_media_period: 604800,
+                                    tmp_sessions: .None, call_receive_timeout_ms: 20000, call_ring_timeout_ms: 90000,
+                                    call_connect_timeout_ms: 30000, call_packet_timeout_ms: 10000,
+                                    me_url_prefix: "https://t.me/", autoupdate_url_prefix: .None,
+                                    gif_search_username: .None, venue_search_username: .None,
+                                    img_search_username: .None, static_maps_provider: .None,
+                                    caption_length_max: 1024, message_length_max: 4096, webfile_dc_id: 4,
+                                    suggested_lang_code: .None, lang_pack_version: .None, base_lang_pack_version: .None,
+                                    reactions_default: .None, autologin_token: .None,
+                                }
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.HelpGetConfig.encode_result(cfg, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_ContactsResolveUsername {
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.ContactsResolveUsername.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                assert req.username == "alice"
+                                let res = blueblood.tl.ContactsResolvedPeer {
+                                    peer: .PeerUser(blueblood.tl.PeerUser { user_id: 77 }),
+                                    chats: [],
+                                    users: [make_test_user(77, .Some(7700), false)],
+                                }
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.ContactsResolveUsername.encode_result(res, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_UpdatesGetState {
+                                let st = if diff_calls == 0 {
+                                    blueblood.tl.UpdatesState { pts: 100, qts: 1, date: 5000, seq: 10, unread_count: 0 }
+                                } else {
+                                    blueblood.tl.UpdatesState { pts: 250, qts: 9, date: 6000, seq: 20, unread_count: 0 }
+                                }
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.UpdatesGetState.encode_result(st, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_UpdatesGetDifference {
+                                diff_calls += 1
+                                let out = std.bytes.Bytes.new()
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.UpdatesGetDifference.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                if diff_calls == 2 {
+                                    reply_err_bytes(move reply, .Transport)
+                                    continue
+                                }
+                                if diff_calls == 5 {
+                                    let long = blueblood.tl.UpdatesDifference.UpdatesDifferenceTooLong(
+                                        blueblood.tl.UpdatesDifferenceTooLong { pts: 240 }
+                                    )
+                                    let _ = try blueblood.tl.UpdatesGetDifference.encode_result(long, mut out)
+                                } else if diff_calls == 1 || diff_calls == 3 {
+                                    assert req.pts == 100
+                                    let sl = blueblood.tl.UpdatesDifference.UpdatesDifferenceSlice(blueblood.tl.UpdatesDifferenceSlice {
+                                        new_messages: [make_test_message(1, .PeerUser(blueblood.tl.PeerUser { user_id: 77 }), 5001, "d1")],
+                                        new_encrypted_messages: [], other_updates: [], chats: [], users: [],
+                                        intermediate_state: blueblood.tl.UpdatesState { pts: 101, qts: 1, date: 5001, seq: 11, unread_count: 0 },
+                                    })
+                                    let _ = try blueblood.tl.UpdatesGetDifference.encode_result(sl, mut out)
+                                } else {
+                                    let fin = blueblood.tl.UpdatesDifference.UpdatesDifferenceData(blueblood.tl.UpdatesDifferenceData {
+                                        new_messages: [make_test_message(2, .PeerUser(blueblood.tl.PeerUser { user_id: 77 }), 5002, "d2")],
+                                        new_encrypted_messages: [], other_updates: [], chats: [], users: [],
+                                        state: blueblood.tl.UpdatesState { pts: 102, qts: 1, date: 5002, seq: 12, unread_count: 0 },
+                                    })
+                                    let _ = try blueblood.tl.UpdatesGetDifference.encode_result(fin, mut out)
+                                }
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (updated_endpoints, saved_states, diff_calls)
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            let cfg = client.get_config()?
+            assert cfg.this_dc == 2
+
+            let resolved = client.resolve_username("@alice")?
+            assert resolved.peer is .PeerUser(u) && u.user_id == 77
+            assert client.peers.get(PeerKey { kind: .User, id: 77 }).is_some()
+
+            client.ack_updates()
+            assert client.process_notice(.NewSession { dc_id: 4 })?.is_empty()
+            assert !client.updates.is_initialized()
+            let raw = std.bytes.Bytes.new()
+            blueblood.tl.Updates.encode(.UpdateShort(blueblood.tl.UpdateShort {
+                update: .UpdateMessageID(blueblood.tl.UpdateMessageID { id: 1, random_id: 2 }), date: 1,
+            }), mut raw)?
+            assert client.process_notice(.Message { update: Box.new(RawUpdate { dc_id: 2, body: raw.into_vec() }) })?.is_empty()
+            assert client.updates.state().pts == 100
+
+            // The second page failed. The next difference must repeat the first page.
+            assert (try client.catch_up()) is .Err(.Invoke { error: .Transport })
+            assert client.updates.state().pts == 100
+            let recovered = client.process_notice(.Message {
+                update: Box.new(RawUpdate { dc_id: 2, body: [0xff, 0xff, 0xff, 0xff] }),
+            })?
+            assert recovered.len() == 2
+            assert client.updates.committed_state().pts == 100
+            client.ack_updates()
+            assert client.updates.committed_state().pts == 102
+            assert client.process_notice(.Lagged { dc_id: 2 })?.is_empty()
+            assert client.updates.state() == UpdateState { pts: 250, qts: 9, date: 6000, seq: 20, channels: [] }
+            assert !client.updates.common_gap && client.updates.committed_state().pts == 102
+            Client.close(move client)
+
+            let (updated_endpoints, saved_states, diff_calls) = std.tasks.Task.join_ok(move srv)
+            // CDN DC option was filtered out; only regular DC 2 endpoint pushed.
+            assert updated_endpoints.len() == 1 && updated_endpoints[0].dc_id == 2 && updated_endpoints[0].port == 443
+            assert diff_calls == 5
+            assert saved_states.len() == 2 && saved_states[0].pts == 100 && saved_states[1].pts == 102
+        }
+    }
+}
+
+test "Client covers sign_in Authorized/SignUpRequired, get_me, get_nearest_dc, limit caps, and channel catch_up" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.from_entries([
+            PeerHash { key: PeerKey { kind: .Channel, id: 600 }, access_hash: 6060, min: false },
+        ])?
+        let updates = UpdateTracker.from_state(UpdateState {
+            pts: 50,
+            qts: 0,
+            date: 3000,
+            seq: 0,
+            channels: [ChannelPts { channel_id: 600, pts: 10 }],
+        })?
+        let cmd_ch = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move cmd_ch) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork {
+                let sign_in_calls: u64 = 0
+                let dialog_calls: u64 = 0
+                let ch_diff_calls: u64 = 0
+                loop {
+                    let cmd = cmd_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    match move cmd {
+                        .Shutdown => break
+                        .SetHome { dc_id, reply, .. } => {
+                            assert dc_id > 0
+                            reply_ok_unit(move reply)
+                        }
+                        .ExportAuth { reply, .. } | .LogOut { reply } => reply_ok_unit(move reply)
+                        .SavePeers { .. } | .SaveUpdateState { .. } | .UpdateEndpoints { .. } => {}
+                        .Invoke { job } => {
+                            let Job { body, reply, .. } = move job
+                            let cid = read_u32_le(body, 0)
+                            if cid == blueblood.tl.CID_AuthSignIn {
+                                sign_in_calls += 1
+                                let out = std.bytes.Bytes.new()
+                                if sign_in_calls == 1 {
+                                    let su = blueblood.tl.AuthAuthorization.AuthAuthorizationSignUpRequired(
+                                        blueblood.tl.AuthAuthorizationSignUpRequired { terms_of_service: .None }
+                                    )
+                                    let _ = try blueblood.tl.AuthSignIn.encode_result(su, mut out)
+                                } else {
+                                    let ok = blueblood.tl.AuthAuthorization.AuthAuthorizationData(
+                                        blueblood.tl.AuthAuthorizationData {
+                                            setup_password_required: false,
+                                            otherwise_relogin_days: .None,
+                                            tmp_sessions: .None,
+                                            future_auth_token: .None,
+                                            user: make_test_user(if sign_in_calls == 2 { 321i64 } else { 322i64 }, .Some(3210), false),
+                                        }
+                                    )
+                                    let _ = try blueblood.tl.AuthSignIn.encode_result(ok, mut out)
+                                }
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_HelpGetNearestDc {
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.HelpGetNearestDc.encode_result(
+                                    blueblood.tl.NearestDc { country: "US", this_dc: 1, nearest_dc: 2 },
+                                    mut out,
+                                )
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_UsersGetUsers {
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.UsersGetUsers.encode_result([make_test_user(321, .Some(3210), false)], mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_MessagesGetDialogs {
+                                dialog_calls += 1
+                                let p1 = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 321 })
+                                let p2 = blueblood.tl.Peer.PeerChat(blueblood.tl.PeerChat { chat_id: 9 })
+                                let slice = blueblood.tl.MessagesDialogs.MessagesDialogsSlice(blueblood.tl.MessagesDialogsSlice {
+                                    count: 10,
+                                    dialogs: [make_test_dialog(p1, 1), make_test_dialog(p2, 2)],
+                                    messages: [make_test_message(1, p1, 3001, "a"), make_test_message(2, p2, 3002, "b")],
+                                    chats: [make_test_basic_chat(9)],
+                                    users: [],
+                                })
+                                let out = std.bytes.Bytes.new()
+                                let _ = try blueblood.tl.MessagesGetDialogs.encode_result(slice, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else if cid == blueblood.tl.CID_UpdatesGetChannelDifference {
+                                ch_diff_calls += 1
+                                let out = std.bytes.Bytes.new()
+                                if ch_diff_calls == 2 {
+                                    reply_ok_bytes(move reply, [0xff, 0xff, 0xff, 0xff])
+                                    continue
+                                }
+                                let first = ch_diff_calls == 1 || ch_diff_calls == 3
+                                let cur = TlCursor.new()
+                                let .Ok(req) = try blueblood.tl.UpdatesGetChannelDifference.decode(mut cur, body) else {
+                                    reply_err_bytes(move reply, .Protocol)
+                                    continue
+                                }
+                                assert req.pts == (if first { 10i32 } else { 13i32 })
+                                let diff = blueblood.tl.UpdatesChannelDifference.UpdatesChannelDifferenceData(
+                                    blueblood.tl.UpdatesChannelDifferenceData {
+                                        final: !first,
+                                        pts: if first { 13i32 } else { 15i32 },
+                                        timeout: .None,
+                                        new_messages: [
+                                            make_test_message(5, .PeerChannel(blueblood.tl.PeerChannel { channel_id: 600 }), 3010, "ch"),
+                                        ],
+                                        other_updates: [],
+                                        chats: [],
+                                        users: [],
+                                    }
+                                )
+                                let _ = try blueblood.tl.UpdatesGetChannelDifference.encode_result(diff, mut out)
+                                reply_ok_bytes(move reply, out.into_vec())
+                            } else {
+                                reply_err_bytes(move reply, .Protocol)
+                            }
+                        }
+                    }
+                }
+                (sign_in_calls, dialog_calls, ch_diff_calls)
+            }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            let tok = LoginToken { phone: "+1555", phone_code_hash: "h1" }
+            assert client.sign_in(tok, "00000")? == .SignUpRequired { phone_code_hash: "h1" }
+            assert client.sign_in(tok, "11111")? == .Authorized { user_id: 321 }
+
+            let ndc = client.get_nearest_dc()?
+            assert ndc.country == "US" && ndc.nearest_dc == 2
+
+            let me = client.get_me()?
+            assert me is .UserData(u) && u.id == 321
+
+            // DialogIter with limit: .Some(1) fetches only 1 page and yields 1 dialog.
+            let it = client.iter_dialogs(.Some(1))
+            assert it.next(mut client)?.is_some()
+            assert it.next(mut client)?.is_none()
+
+            // Normal in-sequence UpdateShortMessage delivers directly without getDifference.
+            let normal_bytes = std.bytes.Bytes.new()
+            blueblood.tl.Updates.encode(
+                .UpdateShortMessage(blueblood.tl.UpdateShortMessage {
+                    out: false, mentioned: false, media_unread: false, silent: false,
+                    id: 1, user_id: 321, message: "ok", pts: 51, pts_count: 1, date: 3005,
+                    fwd_from: .None, via_bot_id: .None, reply_to: .None, entities: .None, ttl_period: .None,
+                }),
+                mut normal_bytes,
+            )?
+            let delivered = client.process_notice(.Message {
+                update: Box.new(RawUpdate { dc_id: 2, body: normal_bytes.into_vec() }),
+            })?
+            assert delivered.len() == 1 && client.updates.committed_state().pts == 50
+            client.ack_updates()
+            assert client.updates.committed_state().pts == 51
+
+            // Channel gap notice triggers updates.getChannelDifference and advances channel pts to 15.
+            let gap_bytes = std.bytes.Bytes.new()
+            let ch_gap = blueblood.tl.Update.UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages {
+                channel_id: 600, messages: [1], pts: 15, pts_count: 1,
+            })
+            let common = blueblood.tl.Update.UpdateDeleteMessages(blueblood.tl.UpdateDeleteMessages {
+                messages: [2], pts: 52, pts_count: 1,
+            })
+            blueblood.tl.Updates.encode(.UpdatesData(blueblood.tl.UpdatesData {
+                updates: [move ch_gap, move common], users: [], chats: [], date: 3010, seq: 1,
+            }), mut gap_bytes)?
+            assert (try client.catch_up_channel(600)) is .Err(.Tl { .. })
+            assert client.updates.channel_pts(600) == .Some(10)
+            let ch_recovered = client.process_notice(.Message {
+                update: Box.new(RawUpdate { dc_id: 2, body: gap_bytes.into_vec() }),
+            })?
+            assert ch_recovered.len() == 3 && ch_recovered[0] is .UpdateDeleteMessages(_)
+            assert client.updates.channel_pts(600) == .Some(15)
+            assert client.updates.state().pts == 52 && client.updates.state().seq == 1
+            client.ack_updates()
+
+            assert client.sign_in(tok, "22222")? == .Authorized { user_id: 322 }
+            assert !client.updates.is_initialized() && client.updates.channel_pts(600).is_none()
+            assert client.peers.get(PeerKey { kind: .User, id: 321 }).is_none()
+            Client.close(move client)
+
+            let (sign_in_calls, dialog_calls, ch_diff_calls) = std.tasks.Task.join_ok(move srv)
+            assert sign_in_calls == 3 && dialog_calls == 1 && ch_diff_calls == 4
+        }
+    }
+}
+
+// ============================================================================
+// 5. Recovery when a request in the middle fails
+// ============================================================================
+
+/// Answers each `Invoke` with the next scripted reply. Returns the requests and the saved states.
+priv fn serve_script(commands: std.sync.Channel<Command>, script: Vec<Result<Vec<u8>, InvokeError>>) -> (Vec<Vec<u8>>, Vec<UpdateState>) {
+    let seen: Vec<Vec<u8>> = []
+    let saved: Vec<UpdateState> = []
+    loop {
+        let cmd = commands.recv() catch { std.sync.ChannelClosed {} => break }
+        match move cmd {
+            .Shutdown => break
+            .SaveUpdateState { state } => saved.push(state)
+            .Invoke { job } => {
+                let Job { body, reply, .. } = move job
+                match script.get_cloned(seen.len()) ?? .Err(.Closed) {
+                    .Ok(bytes) => reply_ok_bytes(move reply, bytes.clone())
+                    .Err(e) => reply_err_bytes(move reply, e.clone())
+                }
+                seen.push(move body)
+            }
+            other => Command.cancel_with(move other, .Closed)
+        }
+    }
+    (seen, saved)
+}
+
+priv fn notice_of(updates: blueblood.tl.Updates) -> UpdateNotice {
+    .Message { update: Box.new(RawUpdate { dc_id: 2, body: mock_tl { mut out => try blueblood.tl.Updates.encode(updates, mut out) } }) }
+}
+
+/// A container with one direct message event and one event for a channel.
+priv fn mixed_notice(pts: i32, channel: blueblood.tl.Update) -> UpdateNotice {
+    notice_of(.UpdatesData(blueblood.tl.UpdatesData {
+        updates: [.UpdateDeleteMessages(blueblood.tl.UpdateDeleteMessages { messages: [1], pts: pts, pts_count: 1 }), channel.clone()],
+        users: [], chats: [], date: 3000, seq: 0,
+    }))
+}
+
+priv fn channel_event(id: i64, pts: i32) -> blueblood.tl.Update {
+    .UpdateDeleteChannelMessages(blueblood.tl.UpdateDeleteChannelMessages { channel_id: id, messages: [1], pts: pts, pts_count: 1 })
+}
+
+priv fn channel_too_long(id: i64, pts: Option<i32>) -> blueblood.tl.Update {
+    .UpdateChannelTooLong(blueblood.tl.UpdateChannelTooLong { channel_id: id, pts: pts })
+}
+
+priv fn refused(code: i32, message: str) -> Result<Vec<u8>, InvokeError> {
+    .Err(.Rpc { error: .Other { code: code, message: message.clone() } })
+}
+
+priv fn empty_difference() -> Vec<u8> {
+    mock_tl { mut out => try blueblood.tl.UpdatesGetDifference.encode_result(
+        .UpdatesDifferenceEmpty(blueblood.tl.UpdatesDifferenceEmpty { date: 3001, seq: 0 }), mut out) }
+}
+
+priv fn channel_page(id: i64, pts: i32) -> Vec<u8> {
+    let page = blueblood.tl.UpdatesChannelDifference.UpdatesChannelDifferenceData(blueblood.tl.UpdatesChannelDifferenceData {
+        final: true, pts: pts, timeout: .None, other_updates: [], chats: [], users: [],
+        new_messages: [make_test_message(5, .PeerChannel(blueblood.tl.PeerChannel { channel_id: id }), 3010, "ch")],
+    })
+    mock_tl { mut out => try blueblood.tl.UpdatesGetChannelDifference.encode_result(page, mut out) }
+}
+
+priv fn full_channel(id: i64) -> PeerHash {
+    PeerHash { key: PeerKey { kind: .Channel, id: id }, access_hash: id * 10, min: false }
+}
+
+test "a channel that can't be read holds back neither common updates nor its own recovery" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.from_entries([full_channel(600), full_channel(603)])?
+        let updates = UpdateTracker.from_state(UpdateState { pts: 50, qts: 0, date: 3000, seq: 0,
+            channels: [ChannelPts { channel_id: 600, pts: 10 }, ChannelPts { channel_id: 602, pts: 10 }] })?
+        let difference = blueblood.tl.UpdatesDifference.UpdatesDifferenceData(blueblood.tl.UpdatesDifferenceData {
+            new_messages: [make_test_message(9, .PeerUser(blueblood.tl.PeerUser { user_id: 7 }), 3002, "dm")],
+            new_encrypted_messages: [], other_updates: [channel_too_long(600, .None)], chats: [], users: [],
+            state: blueblood.tl.UpdatesState { pts: 60, qts: 0, date: 3002, seq: 0, unread_count: 0 },
+        })
+        let script: Vec<Result<Vec<u8>, InvokeError>> = [
+            refused(400, "CHANNEL_PRIVATE"),
+            .Err(.Timeout),
+            refused(-503, "Timeout"),
+            .Ok(channel_page(603, 61)),
+            .Ok(mock_tl { mut out => try blueblood.tl.UpdatesGetDifference.encode_result(difference, mut out) }),
+            refused(403, "CHANNEL_PRIVATE"),
+        ]
+        let commands = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork { serve_script(commands, script) }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(commands.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            // Refused for good: the channel and its cursor go, in the checkpoint too.
+            assert client.process_notice(mixed_notice(51, channel_event(600, 15)))?.len() == 1
+            assert client.updates.channel_gaps.is_empty() && client.updates.channel_pts(600).is_none()
+            client.ack_updates()
+            assert client.updates.committed_state().channels == [ChannelPts { channel_id: 602, pts: 10 }]
+
+            // No access hash, so there is nothing to ask. The cursor stays honest.
+            assert client.process_notice(mixed_notice(52, channel_event(602, 15)))?.len() == 1
+            assert client.updates.channel_gaps.is_empty() && client.updates.channel_pts(602) == .Some(10)
+
+            // Transient: the gap waits with its first hint, whatever later notices say.
+            assert client.process_notice(mixed_notice(53, channel_too_long(603, .Some(40))))?.len() == 1
+            assert client.process_notice(mixed_notice(54, channel_too_long(603, .Some(50))))?.len() == 1
+            assert client.updates.channel_gaps.get_cloned(603) == .Some(40)
+            assert client.process_notice(mixed_notice(55, channel_too_long(603, .Some(60))))?.len() == 2
+            assert client.updates.channel_gaps.is_empty() && client.updates.channel_pts(603) == .Some(61)
+
+            // The same holds for a channel found in a difference.
+            let recovered = client.process_notice(.Lagged { dc_id: 2 })?
+            assert recovered.len() == 1 && recovered[0] is .UpdateNewMessage(m) && message_id_of(m.message) == 9
+            assert client.updates.state().pts == 60 && !client.updates.common_gap && client.updates.channel_gaps.is_empty()
+            Client.close(move client)
+
+            let (seen, _) = std.tasks.Task.join_ok(move srv)
+            let points: Vec<i32> = []
+            for body in seen {
+                if read_u32_le(body, 0) != blueblood.tl.CID_UpdatesGetChannelDifference { continue }
+                let cur = TlCursor.new()
+                if (try blueblood.tl.UpdatesGetChannelDifference.decode(mut cur, body)) is .Ok(req) { points.push(req.pts) }
+            }
+            assert seen.len() == 6 && points == [10, 40, 40, 40, 1]
+        }
+    }
+}
+
+test "a failed getDifference leaves every gap the notice revealed" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let peers = PeerCache.from_entries([full_channel(600)])?
+        let updates = UpdateTracker.from_state(UpdateState { pts: 50, qts: 0, date: 3000, seq: 0,
+            channels: [ChannelPts { channel_id: 600, pts: 10 }] })?
+        let script: Vec<Result<Vec<u8>, InvokeError>> = [
+            .Err(.Transport), .Ok(empty_difference()),
+            .Err(.Transport), .Ok(empty_difference()), .Ok(channel_page(600, 15)),
+        ]
+        let commands = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork { serve_script(commands, script) }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(commands.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+
+            assert (try client.process_notice(notice_of(.UpdatesTooLong(blueblood.tl.UpdatesTooLong {})))) is .Err(.Invoke { error: .Transport })
+            assert client.updates.common_gap && client.updates.state().pts == 50
+            assert client.catch_up()?.is_empty() && !client.updates.common_gap
+
+            // This container skips ahead on the channel first, then on the common sequence.
+            let both = notice_of(.UpdatesData(blueblood.tl.UpdatesData {
+                updates: [channel_event(600, 15), .UpdateDeleteMessages(blueblood.tl.UpdateDeleteMessages { messages: [1], pts: 90, pts_count: 1 })],
+                users: [], chats: [], date: 3000, seq: 0,
+            }))
+            assert (try client.process_notice(both)) is .Err(.Invoke { error: .Transport })
+            assert client.updates.common_gap && client.updates.channel_gaps.contains(600)
+            client.ack_updates()
+            assert client.updates.committed_state().pts == 50
+            assert client.catch_up()?.len() == 1
+            assert !client.updates.common_gap && client.updates.channel_pts(600) == .Some(15)
+            Client.close(move client)
+            let (seen, _) = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 5
+        }
+    }
+}
+
+test "the first baseline doesn't acknowledge channel updates" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let updates = UpdateTracker.from_state(UpdateState { pts: 0, qts: 0, date: 0, seq: 0,
+            channels: [ChannelPts { channel_id: 600, pts: 10 }] })?
+        let peers = PeerCache.from_entries([full_channel(600)])?
+        let state = blueblood.tl.UpdatesState { pts: 100, qts: 1, date: 5000, seq: 10, unread_count: 0 }
+        let script: Vec<Result<Vec<u8>, InvokeError>> = [
+            .Ok(channel_page(600, 13)),
+            .Ok(mock_tl { mut out => try blueblood.tl.UpdatesGetState.encode_result(state, mut out) }),
+        ]
+        let commands = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork { serve_script(commands, script) }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(commands.sink(), test_client_config(), move peers, move updates)
+            errdefer Client.close(move client)
+            assert client.catch_up_channel(600)?.len() == 1
+            assert client.init_updates()?.channels == [ChannelPts { channel_id: 600, pts: 13 }]
+            client.ack_updates()
+            Client.close(move client)
+            let (_, saved) = std.tasks.Task.join_ok(move srv)
+            assert saved.len() == 2 && saved[0].pts == 100 && saved[1].pts == 100
+            assert saved[0].channels == [ChannelPts { channel_id: 600, pts: 10 }]
+            assert saved[1].channels == [ChannelPts { channel_id: 600, pts: 13 }]
+        }
+    }
+}
+
+test "DialogIter yields its page, then reports a cursor peer it can't resolve" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let user = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 10 })
+        let chat = blueblood.tl.Peer.PeerChat(blueblood.tl.PeerChat { chat_id: 30 })
+        // Only a `min` hash for the last dialog's peer.
+        let first = blueblood.tl.MessagesDialogsSlice { count: 2, dialogs: [make_test_dialog(user, 100)],
+            messages: [make_test_message(100, user, 5000, "a")], chats: [], users: [make_test_user(10, .Some(1010), true)] }
+        let complete = first.clone()
+        complete.count = 1
+        let rest = blueblood.tl.MessagesDialogs.MessagesDialogsData(blueblood.tl.MessagesDialogsData {
+            dialogs: [make_test_dialog(chat, 300)], messages: [], chats: [make_test_basic_chat(30)], users: [],
+        })
+        let script: Vec<Result<Vec<u8>, InvokeError>> = [
+            .Ok(mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(.MessagesDialogsSlice(complete.clone()), mut out) }),
+            .Ok(mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(.MessagesDialogsSlice(first.clone()), mut out) }),
+            .Ok(mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(rest, mut out) }),
+        ]
+        let commands = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork { serve_script(commands, script) }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(commands.sink(), test_client_config(), PeerCache.new()?, UpdateTracker.new()?)
+            errdefer Client.close(move client)
+            let key = PeerKey { kind: .User, id: 10 }
+
+            // Nothing follows this page, so the peer doesn't matter.
+            let whole = client.iter_dialogs(.None)
+            assert whole.next(mut client)?.is_some() && whole.next(mut client)?.is_none()
+
+            let it = client.iter_dialogs(.None)
+            assert it.next(mut client)?.is_some()
+            for _ in 0..2 { assert (try it.next(mut client)) is .Err(.MissingPeer { key: missing }) && missing == key }
+            // Once the peer is known, the same iterator carries on.
+            assert client.peers.insert(PeerHash { key: key, access_hash: 1010, min: false })
+            assert it.next(mut client)? is .Some(.DialogData(d)) && d.top_message == 300
+            assert it.next(mut client)?.is_none()
+            Client.close(move client)
+            let (seen, _) = std.tasks.Task.join_ok(move srv)
+            let cur = TlCursor.new()
+            assert seen.len() == 3
+            assert (try blueblood.tl.MessagesGetDialogs.decode(mut cur, seen[2])) is .Ok(next) && next.offset_id == 100
+                && next.offset_peer.view() is .InputPeerUser(u) && u.access_hash == 1010
+        }
+    }
+}
+
+test "DialogIter leaves pinned dialogs out of later counts and stops once it has them all" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        // Two pinned and three other dialogs. Only the first page counts the pinned ones.
+        let pages: Vec<(i32, Vec<i32>)> = [(5, [1, 2, 3]), (3, [4]), (3, [5])]
+        let script: Vec<Result<Vec<u8>, InvokeError>> = []
+        for (count, ids) in pages {
+            let page = blueblood.tl.MessagesDialogsSlice { count: count, dialogs: [], messages: [], chats: [], users: [] }
+            for id in ids {
+                let chat = blueblood.tl.Peer.PeerChat(blueblood.tl.PeerChat { chat_id: id.to_i64() })
+                let .DialogData(d) = make_test_dialog(chat, id) else { continue }
+                d.pinned = id <= 2
+                page.dialogs.push(.DialogData(move d))
+            }
+            script.push(.Ok(mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(.MessagesDialogsSlice(page.clone()), mut out) }))
+        }
+        let commands = std.sync.Channel.new<Command>(32)
+        defer std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+        scope {
+            let srv = fork { serve_script(commands, script) }
+            errdefer std.tasks.Task.cancel(move srv)
+            let client = Client.attach(commands.sink(), test_client_config(), PeerCache.new()?, UpdateTracker.new()?)
+            errdefer Client.close(move client)
+            let it = client.iter_dialogs(.None)
+            let ids: Vec<i32> = []
+            while it.next(mut client)? is .Some(d) {
+                if d is .DialogData(x) { ids.push(x.top_message) }
+            }
+            assert ids == [1, 2, 3, 4, 5]
+            Client.close(move client)
+            let (seen, _) = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 3
+        }
+    }
+}
+
+test "a common gap discards channel hints taken from the container it aborts" {
+    provide { std.sys.Random.Live } {
+        let gap = blueblood.tl.Update.UpdateDeleteMessages(blueblood.tl.UpdateDeleteMessages { messages: [1], pts: 90, pts_count: 1 })
+        // Channel 600 has a cursor from before the container, 700 has none.
+        let cases: Vec<(Vec<blueblood.tl.Update>, i64, Option<i32>)> = [
+            ([channel_event(700, 40), channel_event(700, 42), gap.clone()], 700, .None),
+            ([channel_event(600, 11), channel_event(600, 13), gap.clone()], 600, .Some(10)),
+            ([channel_event(700, 40), channel_too_long(700, .Some(50)), gap.clone()], 700, .Some(50)),
+        ]
+        for (updates, id, hint) in cases {
+            let t = UpdateTracker.from_state(UpdateState { pts: 50, qts: 0, date: 3000, seq: 0,
+                channels: [ChannelPts { channel_id: 600, pts: 10 }] })?
+            let action = t.apply_updates(.UpdatesData(blueblood.tl.UpdatesData {
+                updates: updates.clone(), users: [], chats: [], date: 3000, seq: 0,
+            }))
+            assert action is .NeedDifference { pts: 50, .. } && t.common_gap
+            assert t.channel_gaps.get_cloned(id) == hint
+            assert t.channel_pts(600) == .Some(10) && t.channel_pts(700).is_none()
+        }
+    }
+}

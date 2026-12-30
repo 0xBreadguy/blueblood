@@ -1,0 +1,23 @@
+[package]
+name = "rust_grammers_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+flate2 = "1.2"
+grammers-crypto = "0.12"
+grammers-mtproto = "0.12"
+grammers-tl-parser = "2.0"
+grammers-tl-types = { version = "0.12", features = ["tl-api", "tl-mtproto"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }
+
+[profile.release]
+opt-level = 3
+
+[profile.release-tuned]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true

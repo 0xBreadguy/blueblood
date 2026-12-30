@@ -1,0 +1,343 @@
+namespace blueblood
+
+// ============================================================================
+// Pure File Part Planners & Chunked Streaming Upload / Download
+// ============================================================================
+
+/// Telegram's maximum upload part size (512 KiB).
+pub const MAX_UPLOAD_PART_SIZE: u64 = 524_288
+/// Telegram's threshold above which `upload.saveBigFilePart` / `inputFileBig` must be used (10 MiB).
+pub const BIG_FILE_THRESHOLD: u64 = 10_485_760
+/// Telegram's maximum number of parts per file.
+pub const MAX_UPLOAD_PARTS: u64 = 4000
+
+/// Telegram's required chunk/offset alignment for `upload.getFile` (4 KiB).
+pub const DOWNLOAD_ALIGN: u64 = 4096
+/// Telegram's 1 MiB boundary that `upload.getFile` requests must never cross.
+pub const DOWNLOAD_BOUNDARY: u64 = 1_048_576
+/// Default download chunk size (512 KiB).
+pub const DEFAULT_DOWNLOAD_CHUNK: u64 = 524_288
+/// Maximum download chunk size (1 MiB).
+pub const MAX_DOWNLOAD_CHUNK: u64 = 1_048_576
+
+priv const MAX_PART_RETRIES: u64 = 3
+priv const MAX_FILE_MIGRATIONS: u64 = 4
+
+/// Descriptor for one upload part.
+@derive(Copy, std.Eq, std.Show)
+pub struct UploadPart {
+    pub index: i32
+    pub offset: u64
+    pub len: u64
+}
+
+/// Pure upload plan specifying `file_id`, part size, part count, and small vs big mode.
+@derive(Copy, std.Eq, std.Show)
+pub struct UploadPlan {
+    pub file_id: i64
+    pub total_bytes: u64
+    pub part_size: u64
+    pub total_parts: i32
+    pub is_big: bool
+}
+
+/// Constructs an `UploadPlan` with a freshly generated random 64-bit `file_id` and 512 KiB parts.
+pub fn UploadPlan.new(total_bytes: u64) -> UploadPlan needs { std.sys.Random } fails { ClientError } {
+    let fid = random_i64()?
+    UploadPlan.with_id(fid, total_bytes, MAX_UPLOAD_PART_SIZE)?
+}
+
+/// Constructs a deterministic `UploadPlan` validating Telegram's part-size and part-count rules.
+pub fn UploadPlan.with_id(file_id: i64, total_bytes: u64, part_size: u64) -> UploadPlan fails { ClientError } {
+    if part_size == 0 || part_size > MAX_UPLOAD_PART_SIZE || part_size % 1024 != 0 || MAX_UPLOAD_PART_SIZE % part_size != 0 {
+        fail .InvalidState { detail: "invalid upload part_size (must divide 512 KiB and be a multiple of 1 KiB)" }
+    }
+    let parts_u64: u64 = if total_bytes == 0 {
+        0
+    } else {
+        1 + (total_bytes - 1) / part_size
+    }
+    if parts_u64 > MAX_UPLOAD_PARTS {
+        fail .InvalidState { detail: "file exceeds Telegram 4000-part upload limit" }
+    }
+    UploadPlan {
+        file_id: file_id,
+        total_bytes: total_bytes,
+        part_size: part_size,
+        total_parts: parts_u64.to_i32(),
+        is_big: total_bytes > BIG_FILE_THRESHOLD,
+    }
+}
+
+/// Returns the descriptor for part `index` (`0 <= index < total_parts`).
+pub fn UploadPlan.part(p: UploadPlan, index: i32) -> Option<UploadPart> {
+    if index < 0 || index >= p.total_parts {
+        return .None
+    }
+    let offset = index.to_u64() * p.part_size
+    let remaining = p.total_bytes - offset
+    let len = std.num.min(p.part_size, remaining)
+    .Some(UploadPart { index: index, offset: offset, len: len })
+}
+
+/// Returns all `UploadPart` descriptors in order.
+pub fn UploadPlan.parts(p: UploadPlan) -> Vec<UploadPart> {
+    let out: Vec<UploadPart> = []
+    for i in 0..p.total_parts {
+        if p.part(i) is .Some(part) {
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// Returns the exact byte slice of `data` corresponding to part `index`.
+pub fn UploadPlan.slice_for(p: UploadPlan, data: [u8], index: i32) -> [u8] fails { ClientError } {
+    if data.len() != p.total_bytes {
+        fail .InvalidState { detail: "upload data length does not match UploadPlan.total_bytes" }
+    }
+    let .Some(part) = p.part(index) else {
+        fail .InvalidState { detail: "upload part index out of range" }
+    }
+    data[part.offset..(part.offset + part.len)]
+}
+
+/// Descriptor for one aligned `upload.getFile` request.
+@derive(Copy, std.Eq, std.Show)
+pub struct DownloadChunk {
+    pub offset: u64
+    pub limit: i32
+}
+
+/// Pure download planner guaranteeing 4 KiB alignment and never crossing a 1 MiB boundary.
+@derive(Copy, std.Eq, std.Show)
+pub struct DownloadPlan {
+    pub chunk_size: u64
+    pub max_bytes: u64
+}
+
+pub fn DownloadPlan.new(chunk_size: u64, max_bytes: u64) -> DownloadPlan fails { ClientError } {
+    if chunk_size < DOWNLOAD_ALIGN || chunk_size > MAX_DOWNLOAD_CHUNK || chunk_size % DOWNLOAD_ALIGN != 0 {
+        fail .InvalidState { detail: "download chunk_size must be a multiple of 4 KiB in [4 KiB, 1 MiB]" }
+    }
+    DownloadPlan {
+        chunk_size: chunk_size,
+        max_bytes: max_bytes,
+    }
+}
+
+/// Computes the next `upload.getFile` chunk at `offset`, clamped to never cross a 1 MiB boundary.
+pub fn DownloadPlan.next_chunk(p: DownloadPlan, offset: u64) -> Option<DownloadChunk> fails { ClientError } {
+    if offset % DOWNLOAD_ALIGN != 0 {
+        fail .InvalidState { detail: "download offset must be divisible by 4 KiB" }
+    }
+    if p.max_bytes == 0 || offset >= p.max_bytes {
+        return .None
+    }
+    let into_mib = offset % DOWNLOAD_BOUNDARY
+    let to_boundary = DOWNLOAD_BOUNDARY - into_mib
+    let lim = std.num.min(p.chunk_size, to_boundary)
+    .Some(DownloadChunk { offset: offset, limit: lim.to_i32() })
+}
+
+// ----------------------------------------------------------------------------
+// Streaming upload & download helpers on `Client`
+// ----------------------------------------------------------------------------
+
+priv fn is_transient_invoke_error(err: ClientError) -> bool {
+    match err {
+        .Invoke { error: .Dropped { .. } }
+        | .Invoke { error: .Transport }
+        | .Invoke { error: .Timeout } => true
+        _ => false
+    }
+}
+
+/// Streams all parts according to `plan`, using `upload.saveBigFilePart` for `> 10 MiB`
+/// and `upload.saveFilePart` + `md5_checksum` for `<= 10 MiB`.
+/// Retries transient failures up to `MAX_PART_RETRIES` while keeping the exact same `file_id`.
+pub fn Client.upload_with_plan(
+    mut c: Client,
+    name: str,
+    data: [u8],
+    plan: UploadPlan,
+    md5_checksum: str,
+) -> blueblood.tl.InputFile fails { ClientError } {
+    if plan.total_bytes == 0 {
+        fail .InvalidState { detail: "cannot upload empty file" }
+    }
+    if data.len() != plan.total_bytes {
+        fail .InvalidState { detail: "upload data length does not match plan" }
+    }
+    for idx in 0..plan.total_parts {
+        let slice = plan.slice_for(data, idx)?
+        let body = if plan.is_big {
+            let req = blueblood.tl.UploadSaveBigFilePart {
+                file_id: plan.file_id,
+                file_part: idx,
+                file_total_parts: plan.total_parts,
+                bytes: slice.to_vec(),
+            }
+            encode_tl_body { mut out => try blueblood.tl.UploadSaveBigFilePart.encode(req, mut out) }?
+        } else {
+            let req = blueblood.tl.UploadSaveFilePart {
+                file_id: plan.file_id,
+                file_part: idx,
+                bytes: slice.to_vec(),
+            }
+            encode_tl_body { mut out => try blueblood.tl.UploadSaveFilePart.encode(req, mut out) }?
+        }
+        let saved = for attempt in 0..=MAX_PART_RETRIES {
+            let res = try c.invoke_bytes(.Home, .Safe, body.clone())
+            match move res {
+                .Ok(raw) => {
+                    let ok = if plan.is_big {
+                        decode_tl_body(raw) { mut cur, b => try blueblood.tl.UploadSaveBigFilePart.decode_result(mut cur, b) }?
+                    } else {
+                        decode_tl_body(raw) { mut cur, b => try blueblood.tl.UploadSaveFilePart.decode_result(mut cur, b) }?
+                    }
+                    if ok {
+                        break true
+                    }
+                    if attempt == MAX_PART_RETRIES {
+                        fail .InvalidState { detail: "upload part rejected by server" }
+                    }
+                }
+                .Err(err) => {
+                    if is_transient_invoke_error(err) && attempt < MAX_PART_RETRIES {
+                        // Retry with the same file_id and part index.
+                    } else {
+                        fail err
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !saved {
+            fail .InvalidState { detail: "upload part did not complete" }
+        }
+    }
+    if plan.is_big {
+        .InputFileBig(blueblood.tl.InputFileBig {
+            id: plan.file_id,
+            parts: plan.total_parts,
+            name: name.clone(),
+        })
+    } else {
+        .InputFileData(blueblood.tl.InputFileData {
+            id: plan.file_id,
+            parts: plan.total_parts,
+            name: name.clone(),
+            md5_checksum: md5_checksum.clone(),
+        })
+    }
+}
+
+/// Uploads `data` in 512 KiB chunks, computing `md5_hex` for `<= 10 MiB` files and
+/// switching to `upload.saveBigFilePart` / `InputFileBig` for `> 10 MiB` files.
+pub fn Client.upload_bytes(
+    mut c: Client,
+    name: str,
+    data: [u8],
+) -> blueblood.tl.InputFile needs { LibCrypto, std.sys.Random } fails { ClientError } {
+    if data.len() == 0 {
+        fail .InvalidState { detail: "cannot upload empty file" }
+    }
+    let plan = UploadPlan.new(data.len())?
+    let checksum = if plan.is_big {
+        ""
+    } else {
+        md5_hex(data) catch { e => fail .Crypto { error: e } }
+    }
+    c.upload_with_plan(name, data, plan, checksum)?
+}
+
+/// Downloads a file using an explicit `DownloadPlan`, sending `cdn_supported: false`.
+/// Retries migrations at the same offset, exporting authorization only when the target requests it.
+/// Refuses CDN redirects cleanly with `ClientError.CdnUnsupported`.
+pub fn Client.download_location_with_plan(
+    mut c: Client,
+    location: blueblood.tl.InputFileLocation,
+    dc_id: Option<i32>,
+    plan: DownloadPlan,
+) -> Vec<u8> fails { ClientError } {
+    let target: Target = match dc_id {
+        .Some(id) if id != c.home_dc => .Media { id: id }
+        _ => .Home
+    }
+    let out: Vec<u8> = []
+    let offset: u64 = 0
+    let migrations: u64 = 0
+    let exported_dcs: Vec<i32> = []
+
+    loop {
+        // A full final chunk gives no EOF signal. Probe once at the limit.
+        let chunk = plan.next_chunk(offset)? ?? DownloadChunk { offset: offset, limit: DOWNLOAD_ALIGN.to_i32() }
+        let req = blueblood.tl.UploadGetFile {
+            precise: true,
+            cdn_supported: false,
+            location: location.clone(),
+            offset: chunk.offset.to_i64(),
+            limit: chunk.limit,
+        }
+        let body = encode_tl_body { mut out_b => try blueblood.tl.UploadGetFile.encode(req, mut out_b) }?
+        let res = try c.invoke_bytes(target, .Safe, move body)
+        let raw = match move res {
+            .Ok(b) => b
+            .Err(.Invoke { error: .Rpc { error: .FileMigrate { dc } } }) => {
+                if migrations >= MAX_FILE_MIGRATIONS {
+                    fail .InvalidState { detail: "too many FILE_MIGRATE redirects" }
+                }
+                migrations += 1
+                let next_dc = dc.to_i32()
+                target = if next_dc == c.home_dc { .Home } else { .Media { id: next_dc } }
+                continue
+            }
+            .Err(err) => {
+                // A DC that never saw this account answers AUTH_KEY_UNREGISTERED.
+                let unknown = err is .Invoke { error: .AuthRequired | .Rpc { error: .AuthKeyUnregistered } }
+                if unknown && target is .Media { id } && id != c.home_dc && !exported_dcs.contains(id) {
+                    c.export_auth(id)?
+                    exported_dcs.push(id)
+                    continue
+                }
+                fail err
+            }
+        }
+        let file = decode_tl_body(raw) { mut cur, b => try blueblood.tl.UploadGetFile.decode_result(mut cur, b) }?
+        match move file {
+            .UploadFileCdnRedirect(_) => fail .CdnUnsupported
+            .UploadFileData(d) => {
+                let n = d.bytes.len()
+                if n == 0 {
+                    break
+                }
+                if n > plan.max_bytes - out.len() {
+                    fail .InvalidState { detail: "downloaded bytes exceeded max_bytes" }
+                }
+                for byte in d.bytes {
+                    out.push(byte)
+                }
+                offset += n
+                if n < chunk.limit.to_u64() {
+                    break
+                }
+                if offset % DOWNLOAD_ALIGN != 0 {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Downloads a file up to `max_bytes` using default 512 KiB aligned chunks.
+pub fn Client.download_location(
+    mut c: Client,
+    location: blueblood.tl.InputFileLocation,
+    dc_id: Option<i32>,
+    max_bytes: u64,
+) -> Vec<u8> fails { ClientError } {
+    c.download_location_with_plan(location, dc_id, DownloadPlan.new(DEFAULT_DOWNLOAD_CHUNK, max_bytes)?)?
+}

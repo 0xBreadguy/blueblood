@@ -1,0 +1,523 @@
+namespace blueblood
+
+// ============================================================================
+// Hardened Zero-Copy Telegram TL Binary Wire Codec
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TlError {
+    UnexpectedEof,
+    UnexpectedConstructor { id: u32 },
+    InvalidBytesHeader { byte: u8 },
+    BytesTooLarge { len: u64 },
+    CountExceedsRemaining { count: u64, remaining: u64, min_elem_bytes: u64 },
+    CountExceedsLimit { count: u64, limit: u64 },
+    DepthExceeded { max_depth: u32 },
+    GzipDepthExceeded { max_depth: u32 },
+    NestedContainer,
+    DecompressFailed,
+    BadUtf8,
+    ExpectedTrue,
+    InconsistentFlags { bit: u8 },
+    InvalidRawObject { len: u64 },
+    InvalidBodySize { len: u64, minimum: u64 },
+    TrailingBytes { remaining: u64 },
+}
+
+pub const CID_VECTOR: u32 = 0x1cb5_c415u32
+pub const CID_TRUE: u32 = 0x3fed_d339u32
+pub const CID_BOOL_TRUE: u32 = 0x9972_75b5u32
+pub const CID_BOOL_FALSE: u32 = 0xbc79_9737u32
+pub const CID_GZIP_PACKED: u32 = 0x3072_cfa1u32
+pub const CID_RPC_RESULT: u32 = 0xf35c_6d01u32
+pub const CID_MSG_CONTAINER: u32 = 0x73f1_f8dcu32
+pub const CID_MSG_COPY: u32 = 0xe060_46b2u32
+pub const CID_PONG: u32 = 0x3477_73c5u32
+pub const CID_USERS_GET_USERS: u32 = 0x0d91_a548u32
+pub const CID_INPUT_USER_SELF: u32 = 0xf7c1_b13fu32
+
+@derive(Copy, std.Eq)
+pub struct TlLimits {
+    pub max_depth: u32 = 32u32
+    pub max_gzip_depth: u32 = 2u32
+    pub max_decompressed_bytes: u64 = 16_777_216
+    pub max_vec_elems: u64 = 1_000_000
+    pub max_prealloc_elems: u64 = 4096
+}
+
+/// Zero-copy slice reference into a wire packet buffer (16B, Copy, 0 heap allocs).
+@derive(Copy, std.Eq)
+pub struct WireSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn WireSpan.len(s: WireSpan) -> u64 {
+    s.end - s.start
+}
+
+pub fn WireSpan.bytes(s: WireSpan, buf: [u8]) -> [u8] fails { TlError } {
+    if s.start > s.end || s.end > buf.len() {
+        fail .UnexpectedEof
+    }
+    buf[s.start..s.end]
+}
+
+/// Sealed cursor enforcing overflow-proof bounds, nesting depth, gzip depth, and container rules.
+@derive(Copy)
+pub struct TlCursor {
+    priv pos: u64
+    priv depth: u32
+    priv gzip_depth: u32
+    priv in_container: bool
+    priv limits: TlLimits
+}
+
+pub fn TlCursor.new() -> TlCursor {
+    TlCursor {
+        pos: 0,
+        depth: 0u32,
+        gzip_depth: 0u32,
+        in_container: false,
+        limits: TlLimits {},
+    }
+}
+
+pub fn TlCursor.with_limits(limits: TlLimits) -> TlCursor {
+    TlCursor {
+        pos: 0,
+        depth: 0u32,
+        gzip_depth: 0u32,
+        in_container: false,
+        limits: limits,
+    }
+}
+
+pub fn TlCursor.pos(c: TlCursor) -> u64 {
+    c.pos
+}
+
+pub fn TlCursor.remaining(c: TlCursor, buf: [u8]) -> u64 {
+    if c.pos >= buf.len() { 0 } else { buf.len() - c.pos }
+}
+
+priv fn ensure_bytes(c: TlCursor, buf: [u8], need: u64) fails { TlError } {
+    if c.pos > buf.len() || buf.len() - c.pos < need {
+        fail .UnexpectedEof
+    }
+}
+
+pub fn TlCursor.expect_eof(c: TlCursor, buf: [u8]) fails { TlError } {
+    let rem = c.remaining(buf)
+    if rem != 0 {
+        fail .TrailingBytes { remaining: rem }
+    }
+}
+
+pub fn TlCursor.peek_u32(c: TlCursor, buf: [u8]) -> u32 fails { TlError } {
+    ensure_bytes(c, buf, 4)?
+    read_u32_le(buf, c.pos)
+}
+
+pub fn TlCursor.read_u32(mut c: TlCursor, buf: [u8]) -> u32 fails { TlError } {
+    ensure_bytes(c, buf, 4)?
+    let v = read_u32_le(buf, c.pos)
+    c.pos += 4
+    v
+}
+
+pub fn TlCursor.expect_constructor(mut c: TlCursor, buf: [u8], expected: u32) fails { TlError } {
+    let id = c.read_u32(buf)?
+    if id != expected {
+        fail .UnexpectedConstructor { id: id }
+    }
+}
+
+pub fn TlCursor.read_i32(mut c: TlCursor, buf: [u8]) -> i32 fails { TlError } {
+    c.read_u32(buf)?.to_i32()
+}
+
+pub fn TlCursor.read_u64(mut c: TlCursor, buf: [u8]) -> u64 fails { TlError } {
+    ensure_bytes(c, buf, 8)?
+    let v = read_u64_le(buf, c.pos)
+    c.pos += 8
+    v
+}
+
+pub fn TlCursor.read_i64(mut c: TlCursor, buf: [u8]) -> i64 fails { TlError } {
+    c.read_u64(buf)?.to_i64()
+}
+
+pub fn TlCursor.read_f64(mut c: TlCursor, buf: [u8]) -> f64 fails { TlError } {
+    std.f64.from_bits(c.read_u64(buf)?)
+}
+
+pub fn TlCursor.read_int128(mut c: TlCursor, buf: [u8]) -> [u8; 16] fails { TlError } {
+    ensure_bytes(c, buf, 16)?
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = buf[c.pos + i]
+    }
+    c.pos += 16
+    out
+}
+
+pub fn TlCursor.read_int256(mut c: TlCursor, buf: [u8]) -> [u8; 32] fails { TlError } {
+    ensure_bytes(c, buf, 32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = buf[c.pos + i]
+    }
+    c.pos += 32
+    out
+}
+
+pub fn TlCursor.read_true(mut c: TlCursor, buf: [u8], boxed: bool) -> bool fails { TlError } {
+    if boxed { c.expect_constructor(buf, CID_TRUE)? }
+    true
+}
+
+pub fn TlCursor.read_bool(mut c: TlCursor, buf: [u8]) -> bool fails { TlError } {
+    let id = c.read_u32(buf)?
+    if id == CID_BOOL_TRUE {
+        true
+    } else if id == CID_BOOL_FALSE {
+        false
+    } else {
+        fail .UnexpectedConstructor { id: id }
+    }
+}
+
+/// Reads a TL byte-string span zero-copy, rejecting reserved `0xFF` headers and advancing past 4B alignment.
+pub fn TlCursor.read_bytes_span(mut c: TlCursor, buf: [u8]) -> WireSpan fails { TlError } {
+    ensure_bytes(c, buf, 1)?
+    let b0 = buf[c.pos]
+    let hdr: u64 = 0
+    let len: u64 = 0
+    if b0 < 254u8 {
+        hdr = 1
+        len = b0.to_u64()
+    } else if b0 == 254u8 {
+        ensure_bytes(c, buf, 4)?
+        hdr = 4
+        len = buf[c.pos + 1].to_u64()
+            | (buf[c.pos + 2].to_u64() << 8)
+            | (buf[c.pos + 3].to_u64() << 16)
+    } else {
+        fail .InvalidBytesHeader { byte: b0 }
+    }
+    let total = hdr + len
+    let rem = total % 4
+    let padded = if rem == 0 { total } else { total + (4 - rem) }
+    ensure_bytes(c, buf, padded)?
+    let start = c.pos + hdr
+    c.pos += padded
+    WireSpan { start: start, end: start + len }
+}
+
+pub fn TlCursor.read_str(mut c: TlCursor, buf: [u8]) -> str fails { TlError } {
+    let sp = c.read_bytes_span(buf)?
+    std.text.from_utf8_slice(buf[sp.start..sp.end]) catch { _ => fail .BadUtf8 }
+}
+
+pub fn TlCursor.read_bytes(mut c: TlCursor, buf: [u8]) -> Vec<u8> fails { TlError } {
+    let sp = c.read_bytes_span(buf)?
+    buf[sp.start..sp.end].to_vec()
+}
+
+// A terminal !X is the boxed query itself, bounded by the enclosing RPC frame.
+priv fn validate_raw_object(len: u64) fails { TlError } {
+    if len < 4 || len % 4 != 0 {
+        fail .InvalidRawObject { len: len }
+    }
+}
+
+pub fn TlCursor.read_raw_object(mut c: TlCursor, buf: [u8]) -> Vec<u8> fails { TlError } {
+    let n = c.remaining(buf)
+    validate_raw_object(n)?
+    let data = buf[c.pos..buf.len()].to_vec()
+    c.pos = buf.len()
+    data
+}
+
+/// Two-tier untrusted vector allocation guard: validates wire feasibility (`count <= remaining / min_elem`)
+/// and caps upfront pre-allocation (`min(count, max_prealloc_elems)`) BEFORE any `Vec.with_capacity`.
+pub fn TlCursor.begin_vec(
+    mut c: TlCursor,
+    buf: [u8],
+    boxed: bool,
+    min_elem_bytes: u64,
+) -> (u64, u64) fails { TlError } {
+    if boxed {
+        let cid = c.read_u32(buf)?
+        if cid != CID_VECTOR {
+            fail .UnexpectedConstructor { id: cid }
+        }
+    }
+    let count = c.read_u32(buf)?.to_u64()
+    if count > c.limits.max_vec_elems {
+        fail .CountExceedsLimit { count: count, limit: c.limits.max_vec_elems }
+    }
+    let rem = c.remaining(buf)
+    // A bare empty constructor has no payload. The count and allocation
+    // caps still apply, but there is no byte budget to divide by.
+    if min_elem_bytes > 0 && count > rem / min_elem_bytes {
+        fail .CountExceedsRemaining { count: count, remaining: rem, min_elem_bytes: min_elem_bytes }
+    }
+    let safe_cap = std.num.min(count, c.limits.max_prealloc_elems)
+    (count, safe_cap)
+}
+
+pub fn TlCursor.enter_nested(mut c: TlCursor) fails { TlError } {
+    if c.depth >= c.limits.max_depth {
+        fail .DepthExceeded { max_depth: c.limits.max_depth }
+    }
+    c.depth += 1u32
+}
+
+pub fn TlCursor.leave_nested(mut c: TlCursor) {
+    if c.depth > 0u32 {
+        c.depth -= 1u32
+    }
+}
+
+/// Decompresses `gzip_packed#3072cfa1` into `out` under `max_gzip_depth` and `max_decompressed_bytes`,
+/// returning a child cursor for decoding `out`.
+pub fn TlCursor.unpack_gzip_into(
+    mut c: TlCursor,
+    buf: [u8],
+    mut out: Vec<u8>,
+) -> TlCursor fails { TlError } {
+    if c.gzip_depth >= c.limits.max_gzip_depth {
+        fail .GzipDepthExceeded { max_depth: c.limits.max_gzip_depth }
+    }
+    let cid = c.read_u32(buf)?
+    if cid != CID_GZIP_PACKED {
+        fail .UnexpectedConstructor { id: cid }
+    }
+    let sp = c.read_bytes_span(buf)?
+    out.clear()
+    let _ = std.compress.gzip.decompress_into(
+        buf[sp.start..sp.end],
+        c.limits.max_decompressed_bytes,
+        mut out,
+    ) catch { _ => fail .DecompressFailed }
+    TlCursor {
+        pos: 0,
+        depth: c.depth,
+        gzip_depth: c.gzip_depth + 1u32,
+        in_container: c.in_container,
+        limits: c.limits,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct MsgContainerEntry {
+    pub msg_id: i64
+    pub seq_no: i32
+    pub body: WireSpan
+}
+
+/// Decodes a bare MTProto `msg_container#73f1f8dc` zero-copy, rejecting nested containers.
+pub fn TlCursor.read_msg_container(mut c: TlCursor, buf: [u8]) -> Vec<MsgContainerEntry> fails { TlError } {
+    if c.in_container {
+        fail .NestedContainer
+    }
+    let cid = c.read_u32(buf)?
+    if cid != CID_MSG_CONTAINER {
+        fail .UnexpectedConstructor { id: cid }
+    }
+    let (count, cap) = c.begin_vec(buf, false, 16)?
+    let entries: Vec<MsgContainerEntry> = Vec.with_capacity(cap)
+    for _ in 0..count {
+        let mid = c.read_i64(buf)?
+        let seq = c.read_i32(buf)?
+        let blen_i = c.read_i32(buf)?
+        if blen_i < 0 {
+            fail .UnexpectedEof
+        }
+        let blen = blen_i.to_u64()
+        ensure_bytes(c, buf, blen)?
+        if blen >= 4 && read_u32_le(buf, c.pos) == CID_MSG_CONTAINER {
+            fail .NestedContainer
+        }
+        let start = c.pos
+        c.pos += blen
+        entries.push(MsgContainerEntry {
+            msg_id: mid,
+            seq_no: seq,
+            body: WireSpan { start: start, end: start + blen },
+        })
+    }
+    entries
+}
+
+// ============================================================================
+// TL Wire Writers (strictly length-checked)
+// ============================================================================
+
+// Check the generated encoder against the same lower bound that protects
+// vector decoding. Even bare TL bodies consist of whole 32-bit words.
+pub fn check_tl_body(len: u64, minimum: u64) fails { TlError } {
+    if len < minimum || len % 4 != 0 {
+        fail .InvalidBodySize { len: len, minimum: minimum }
+    }
+}
+
+pub fn write_raw_object(mut out: std.bytes.Bytes, data: [u8]) fails { TlError } {
+    validate_raw_object(data.len())?
+    out.push_bytes(data)
+}
+
+pub fn write_vec_header(mut out: std.bytes.Bytes, boxed: bool, count: u64) fails { TlError } {
+    if count > 0x7fff_ffff {
+        fail .CountExceedsLimit { count: count, limit: 0x7fff_ffff }
+    }
+    if boxed {
+        out.push_u32_le(CID_VECTOR)
+    }
+    out.push_u32_le(count.to_u32())
+}
+
+pub fn write_tl_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { TlError } {
+    let n = data.len()
+    if n > 0x00ff_ffff {
+        fail .BytesTooLarge { len: n }
+    }
+    let total: u64 = 0
+    if n < 254 {
+        out.push_byte(n.to_u8())
+        total = 1 + n
+    } else {
+        out.push_byte(254u8)
+        out.push_byte((n & 0xff).to_u8())
+        out.push_byte(((n >> 8) & 0xff).to_u8())
+        out.push_byte(((n >> 16) & 0xff).to_u8())
+        total = 4 + n
+    }
+    out.push_bytes(data)
+    let rem = total % 4
+    if rem != 0 {
+        for _ in 0..(4 - rem) {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+pub fn write_tl_str(mut out: std.bytes.Bytes, s: str) fails { TlError } {
+    let b: [u8] = s
+    write_tl_bytes(mut out, b)?
+}
+
+pub fn require_tl_true(value: bool) fails { TlError } {
+    if !value { fail .ExpectedTrue }
+}
+
+pub fn write_tl_true(mut out: std.bytes.Bytes, value: bool) fails { TlError } {
+    require_tl_true(value)?
+    out.push_u32_le(CID_TRUE)
+}
+
+pub fn write_tl_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_u32_le(if v { CID_BOOL_TRUE } else { CID_BOOL_FALSE })
+}
+
+/// Encode `users.getUsers([inputUserSelf])`
+pub fn encode_users_get_self(mut out: std.bytes.Bytes) {
+    out.push_u32_le(CID_USERS_GET_USERS)
+    out.push_u32_le(CID_VECTOR)
+    out.push_u32_le(1u32)
+    out.push_u32_le(CID_INPUT_USER_SELF)
+}
+
+// ============================================================================
+// Wire Codec & Security Hardening Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn check_huge_count_zero_alloc(pkt: [u8]) -> bool {
+    let c = TlCursor.new()
+    let r = try blueblood.tl.MessagesDialogs.decode(mut c, pkt)
+    r is .Err(.CountExceedsLimit { .. }) || r is .Err(.CountExceedsRemaining { .. })
+}
+
+test "untrusted huge vector counts are rejected with zero heap allocations" {
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_u32_le(blueblood.tl.CID_MessagesDialogsSlice)
+    pkt.push_u32_le(1u32)
+    pkt.push_u32_le(CID_VECTOR)
+    pkt.push_u32_le(0xffff_ffffu32)
+    assert check_huge_count_zero_alloc(pkt.view_of())
+
+    // Within max_vec_elems but impossible for 16B packet -> CountExceedsRemaining with 0 allocs
+    let pkt2 = std.bytes.Bytes.new()
+    pkt2.push_u32_le(blueblood.tl.CID_MessagesDialogsSlice)
+    pkt2.push_u32_le(1u32)
+    pkt2.push_u32_le(CID_VECTOR)
+    pkt2.push_u32_le(500u32)
+    assert check_huge_count_zero_alloc(pkt2.view_of())
+}
+
+test "TlCursor rejects 0xFF byte header, nested msg_container, and depth overflow" {
+    let bad_ff: [u8; 4] = [0xffu8, 0u8, 0u8, 0u8]
+    let c = TlCursor.new()
+    assert (try c.read_bytes_span(bad_ff)) is .Err(.InvalidBytesHeader { byte: 0xffu8 })
+
+    // Nested msg_container inside msg_container -> NestedContainer
+    let mc = std.bytes.Bytes.new()
+    mc.push_u32_le(CID_MSG_CONTAINER)
+    mc.push_u32_le(1u32)
+    mc.push_u64_le(1u64)
+    mc.push_u32_le(0u32)
+    mc.push_u32_le(8u32)
+    mc.push_u32_le(CID_MSG_CONTAINER)
+    mc.push_u32_le(0u32)
+    let c2 = TlCursor.new()
+    assert (try c2.read_msg_container(mc.view_of())) is .Err(.NestedContainer)
+
+    // Depth guard
+    let c3 = TlCursor.with_limits(TlLimits { max_depth: 2u32 })
+    c3.enter_nested()?
+    c3.enter_nested()?
+    assert (try c3.enter_nested()) is .Err(.DepthExceeded { max_depth: 2u32 })
+    c3.leave_nested()
+    c3.enter_nested()?
+}
+
+test "gzip_packed matches grammers-mtproto manual_tl real wire packet" {
+    let rpc_result: Vec<u8> = [
+        1u8, 109u8, 92u8, 243u8, 132u8, 41u8, 150u8, 69u8, 54u8, 75u8, 49u8, 94u8, 161u8, 207u8, 114u8, 48u8,
+        254u8, 140u8, 1u8, 0u8, 31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 149u8, 147u8,
+        61u8, 75u8, 195u8, 80u8, 20u8, 134u8, 79u8, 62u8, 20u8, 84u8, 170u8, 1u8, 17u8, 28u8, 68u8, 28u8,
+        132u8, 110u8, 183u8, 247u8, 38u8, 185u8, 249u8, 154u8, 58u8, 10u8, 130u8, 116u8, 116u8, 170u8, 54u8, 109u8,
+        18u8, 11u8, 173u8, 169u8, 109u8, 90u8, 112u8, 210u8, 209u8, 81u8, 112u8, 112u8, 22u8, 127u8, 131u8, 56u8,
+        232u8, 232u8, 224u8, 143u8, 112u8, 112u8, 238u8, 159u8, 168u8, 55u8, 31u8, 234u8, 77u8, 91u8, 82u8, 26u8,
+        184u8, 57u8, 36u8, 79u8, 222u8, 115u8, 222u8, 251u8, 38u8, 9u8, 170u8, 27u8, 218u8, 209u8, 62u8, 128u8,
+        113u8, 76u8, 234u8, 181u8, 83u8, 82u8, 55u8, 31u8, 175u8, 223u8, 101u8, 0u8, 216u8, 249u8, 120u8, 217u8,
+        219u8, 102u8, 181u8, 244u8, 244u8, 186u8, 203u8, 10u8, 8u8, 108u8, 109u8, 18u8, 221u8, 70u8, 132u8, 234u8,
+        136u8, 152u8, 20u8, 81u8, 13u8, 222u8, 132u8, 148u8, 43u8, 11u8, 184u8, 144u8, 241u8, 178u8, 138u8, 49u8,
+        113u8, 176u8, 171u8, 90u8, 142u8, 175u8, 106u8, 45u8, 199u8, 79u8, 46u8, 217u8, 145u8, 63u8, 53u8, 126u8,
+        117u8, 241u8, 92u8, 49u8, 215u8, 215u8, 48u8, 17u8, 197u8, 185u8, 185u8, 179u8, 156u8, 252u8, 113u8, 49u8,
+        227u8, 91u8, 60u8, 39u8, 148u8, 240u8, 190u8, 196u8, 127u8, 95u8, 134u8, 217u8, 116u8, 176u8, 238u8, 89u8,
+        177u8, 47u8, 181u8, 200u8, 151u8, 180u8, 156u8, 206u8, 229u8, 247u8, 35u8, 229u8, 252u8, 176u8, 156u8, 8u8,
+        198u8, 252u8, 126u8, 138u8, 184u8, 144u8, 241u8, 57u8, 57u8, 106u8, 139u8, 114u8, 148u8, 167u8, 115u8, 178u8,
+        73u8, 46u8, 199u8, 34u8, 46u8, 100u8, 124u8, 206u8, 126u8, 245u8, 162u8, 185u8, 98u8, 166u8, 227u8, 242u8,
+        55u8, 16u8, 81u8, 49u8, 159u8, 227u8, 18u8, 125u8, 93u8, 222u8, 207u8, 202u8, 76u8, 14u8, 126u8, 172u8,
+        163u8, 69u8, 126u8, 148u8, 76u8, 87u8, 178u8, 9u8, 139u8, 213u8, 66u8, 148u8, 185u8, 177u8, 48u8, 0u8,
+        159u8, 211u8, 52u8, 167u8, 118u8, 198u8, 27u8, 189u8, 145u8, 134u8, 6u8, 145u8, 215u8, 65u8, 205u8, 176u8,
+        11u8, 240u8, 201u8, 158u8, 171u8, 150u8, 36u8, 104u8, 177u8, 90u8, 211u8, 37u8, 184u8, 99u8, 63u8, 11u8,
+        30u8, 2u8, 124u8, 63u8, 200u8, 73u8, 253u8, 98u8, 141u8, 206u8, 199u8, 233u8, 119u8, 18u8, 63u8, 11u8,
+        207u8, 34u8, 76u8, 38u8, 147u8, 155u8, 120u8, 193u8, 248u8, 48u8, 185u8, 23u8, 207u8, 186u8, 117u8, 214u8,
+        146u8, 26u8, 247u8, 57u8, 56u8, 1u8, 184u8, 63u8, 19u8, 18u8, 189u8, 82u8, 102u8, 51u8, 47u8, 162u8,
+        168u8, 55u8, 112u8, 42u8, 149u8, 8u8, 117u8, 189u8, 10u8, 123u8, 247u8, 65u8, 219u8, 95u8, 247u8, 195u8,
+        97u8, 127u8, 112u8, 53u8, 108u8, 244u8, 61u8, 144u8, 221u8, 246u8, 101u8, 192u8, 116u8, 171u8, 65u8, 24u8,
+        6u8, 29u8, 47u8, 13u8, 83u8, 73u8, 203u8, 15u8, 58u8, 186u8, 13u8, 141u8, 216u8, 3u8, 0u8, 0u8,
+    ]
+    let c = TlCursor.new()
+    let cid = c.read_u32(rpc_result)?
+    assert cid == CID_RPC_RESULT
+    let _req_mid = c.read_i64(rpc_result)?
+    let out: Vec<u8> = []
+    let _inner = c.unpack_gzip_into(rpc_result, mut out)?
+    assert out.len() == 984
+}

@@ -1,0 +1,594 @@
+namespace blueblood
+
+// ============================================================================
+// Blueblood MTProto 2.0 Benchmark & Utility CLI
+// Preserves exact CLI arguments & JSON schema for bench/run_3way.py while
+// exercising the C-backed AuthKey / Aes256Ctr / Montgomery factorize /
+// hardened TlCursor / spec-accurate TL parser implementations.
+// ============================================================================
+
+priv fn make_bench_raw_key() -> [u8; 256] {
+    let raw: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        raw[i] = ((i * 7 + 3) & 0xff).to_u8()
+    }
+    raw
+}
+
+priv fn emit_json(name: str, iters: u64, total_ns: u64, checksum: u64, extra: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let per_iter_x100 = (total_ns * 100u64) / iters
+    let whole = per_iter_x100 / 100u64
+    let frac = per_iter_x100 % 100u64
+    let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
+    let line = "{\"bench\":\"$name\",\"iters\":$iters,\"total_ns\":$total_ns,\"per_iter_ns\":$whole.$frac_s,\"checksum\":$checksum,\"extra\":\"$extra\"}\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn run_mtproto_v2_pure(name: str, payload_len: u64, iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError, CryptoError } {
+    let raw = make_bench_raw_key()
+    let pk = blueblood.unaudited.PureKey.from_bytes(raw)?
+    defer blueblood.unaudited.PureKey.close(move pk)
+
+    let base = Vec.filled<u8>(payload_len, 0u8)
+    for i in 0..payload_len {
+        base[i] = ((i * 31 + 17) & 0xff).to_u8()
+    }
+    let pad = 16 + (16 - (payload_len % 16))
+    let body_len = payload_len + pad
+    let srv_pkt = build_server_packet_pure(pk, base)
+
+    let work_enc = Vec.filled<u8>(24 + body_len, 0u8)
+    let work_dec = Vec.filled<u8>(srv_pkt.len(), 0u8)
+    let checksum: u64 = 0
+
+    for _ in 0..2 {
+        for j in 0..srv_pkt.len() {
+            work_dec[j] = srv_pkt[j]
+        }
+        pk.open_packet(.ServerToClient, mut work_dec)?
+        assert work_dec[24] == base[0]
+    }
+
+    let t0 = std.perf.now_ns()
+    for it in 0..iters {
+        for j in 0..8 {
+            work_enc[j] = pk.key_id[j]
+        }
+        for j in 0..payload_len {
+            work_enc[24 + j] = base[j]
+        }
+        work_enc[24] = work_enc[24].wrapping_add((it & 0xff).to_u8())
+        for j in payload_len..body_len {
+            work_enc[24 + j] = 0x5au8
+        }
+        let mk = pk.seal(.ClientToServer, mut work_enc.items.slice_mut(24, 24 + body_len))
+        for j in 0..16 {
+            work_enc[8 + j] = mk[j]
+        }
+        checksum = checksum.wrapping_add(mk[0].to_u64()).wrapping_add(work_enc[24].to_u64())
+
+        for j in 0..srv_pkt.len() {
+            work_dec[j] = srv_pkt[j]
+        }
+        pk.open_packet(.ServerToClient, mut work_dec)?
+        checksum = checksum.wrapping_add(work_dec[24].to_u64()).wrapping_add(work_dec[24 + payload_len - 1].to_u64())
+    }
+    let elapsed = std.perf.now_ns() - t0
+    emit_json(name, iters, elapsed, checksum.black_box(), "pure_blood_aes256_ige")?
+}
+
+priv fn run_mtproto_v2_aesni(name: str, payload_len: u64, iters: u64) needs { std.sys.Stdio, LibCrypto } fails { std.sys.IoError, CryptoError } {
+    let raw = make_bench_raw_key()
+    let ak = AuthKey.from_bytes(raw)?
+    defer AuthKey.close(move ak)
+
+    let base = Vec.filled<u8>(payload_len, 0u8)
+    for i in 0..payload_len {
+        base[i] = ((i * 31 + 17) & 0xff).to_u8()
+    }
+    let pad = 16 + (16 - (payload_len % 16))
+    let body_len = payload_len + pad
+    let srv_pkt = build_server_packet(mut ak, base)?
+
+    let work_enc = Vec.filled<u8>(24 + body_len, 0u8)
+    let work_dec = Vec.filled<u8>(srv_pkt.len(), 0u8)
+    let checksum: u64 = 0
+
+    for j in 0..srv_pkt.len() {
+        work_dec[j] = srv_pkt[j]
+    }
+    ak.open_packet(.ServerToClient, mut work_dec)?
+    assert work_dec[24] == base[0] && work_dec[24 + payload_len - 1] == base[payload_len - 1]
+
+    let t0 = std.perf.now_ns()
+    for it in 0..iters {
+        for j in 0..8 {
+            work_enc[j] = ak.key_id[j]
+        }
+        for j in 0..payload_len {
+            work_enc[24 + j] = base[j]
+        }
+        work_enc[24] = work_enc[24].wrapping_add((it & 0xff).to_u8())
+        for j in payload_len..body_len {
+            work_enc[24 + j] = 0x5au8
+        }
+        let mk = ak.seal(.ClientToServer, mut work_enc.items.slice_mut(24, 24 + body_len))?
+        for j in 0..16 {
+            work_enc[8 + j] = mk[j]
+        }
+        checksum = checksum.wrapping_add(mk[0].to_u64()).wrapping_add(work_enc[24].to_u64())
+
+        for j in 0..srv_pkt.len() {
+            work_dec[j] = srv_pkt[j]
+        }
+        ak.open_packet(.ServerToClient, mut work_dec)?
+        checksum = checksum.wrapping_add(work_dec[24].to_u64()).wrapping_add(work_dec[24 + payload_len - 1].to_u64())
+    }
+    let elapsed = std.perf.now_ns() - t0
+    emit_json(name, iters, elapsed, checksum.black_box(), "blueblood_aesni_awslc")?
+}
+
+priv fn run_obfuscated_ctr_pure(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let key: [u8; 32] = [0x42u8; 32]
+    let iv: [u8; 16] = [0x42u8; 16]
+    let tx = blueblood.unaudited.PureCtr256.new(key, iv)
+    let rx = blueblood.unaudited.PureCtr256.new(key, iv)
+    let tx_buf = Vec.filled<u8>(65536, 0xabu8)
+    let rx_buf = Vec.filled<u8>(65536, 0xcdu8)
+    let checksum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        tx.apply(mut tx_buf)
+        rx.apply(mut rx_buf)
+        checksum = checksum.wrapping_add(tx_buf[0].to_u64() + rx_buf[0].to_u64())
+    }
+    let elapsed = std.perf.now_ns() - t0
+    emit_json("obfuscated_ctr_64KB_pure", iters, elapsed, checksum.black_box(), "pure_blood_aes256_ctr")?
+}
+
+priv fn run_obfuscated_ctr_awslc(iters: u64) needs { std.sys.Stdio, LibCrypto } fails { std.sys.IoError, CryptoError } {
+    let key: [u8; 32] = [0x42u8; 32]
+    let iv: [u8; 16] = [0x42u8; 16]
+    let tx = Aes256Ctr.new(key, iv)?
+    defer Aes256Ctr.close(move tx)
+    let rx = Aes256Ctr.new(key, iv)?
+    defer Aes256Ctr.close(move rx)
+
+    // In-place hardware AWS-LC EVP AES-256-CTR (zero extra copy!)
+    let tx_buf = Vec.filled<u8>(65536, 0xabu8)
+    let rx_buf = Vec.filled<u8>(65536, 0xcdu8)
+    let checksum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        tx.apply(mut tx_buf)?
+        rx.apply(mut rx_buf)?
+        checksum = checksum.wrapping_add(tx_buf[0].to_u64() + rx_buf[0].to_u64())
+    }
+    let elapsed = std.perf.now_ns() - t0
+    emit_json("obfuscated_ctr_64KB_awslc", iters, elapsed, checksum.black_box(), "awslc_evp_aes256_ctr_inplace")?
+}
+
+/// Returns why generation failed, or `.None` on success.
+priv fn run_gen(args: [str], side: CodecSide, out: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let path = args[0]
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Some("$path: ${kind.message()}")
+        std.Malformed { .. } => return .Some("$path: not valid UTF-8")
+    }
+    let defs = parse_tl_schema(text) catch { e => return .Some("$path: $e") }
+    let roots: Vec<str> = []
+    for i in 1..args.len() { roots.push(args[i].clone()) }
+    let cfg = CodegenConfig { target_namespace: "blueblood.tl", roots: roots, side: side }
+    let code = generate_blood_module(defs, cfg) catch { e => return .Some("$e") }
+    let written = if out is .Some(file) { try std.sys.write_text(file, code) } else { try std.sys.Stdio.write_out(code) }
+    if written is .Err(e) { .Some("$e") } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { LibCrypto } {
+                let args = std.os.args()
+                if args.len() == 1 && args[0] == "--version" {
+                    std.sys.Stdio.write_out("blueblood 0.1.0\n") catch { std.sys.IoError { .. } => return 1u8 }
+                    return 0u8
+                }
+                if args.len() > 0 && args[0] == "gen" {
+                    let at: u64 = 1
+                    let side: CodecSide = if args.len() > at && args[at] == "--server" { .Server } else { .Client }
+                    if side == .Server { at += 1 }
+                    let out: Option<str> = if args.len() > at + 1 && args[at] == "--out" { .Some(args[at + 1].clone()) } else { .None }
+                    if out.is_some() { at += 2 }
+                    if args.len() < at + 2 {
+                        std.sys.Stdio.eprintln("usage: blueblood gen [--server] [--out <file>] <schema.tl> <root...>")
+                        return 2u8
+                    }
+                    if run_gen(args.view_of()[at..args.len()], side, out) is .Some(why) {
+                        std.sys.Stdio.eprintln("blueblood gen: $why")
+                        return 1u8
+                    }
+                    return 0u8
+                }
+                if args.len() == 1 && args[0] == "probe-test-dc" { return run_probe_dc() }
+                if args.len() == 1 && args[0] == "probe-test-account" { return run_probe_account() }
+                if args.len() == 1 && args[0] == "selftest" {
+                    let ok_self: Option<()> = try {
+                        let raw = make_bench_raw_key()
+                        let srv_ak = AuthKey.from_bytes(raw)?
+                        defer AuthKey.close(move srv_ak)
+                        let k = srv_ak.kernel()
+                        let mtp = EncryptedMtp.new(AuthKey.from_bytes(raw)?, 0x1122_3344_5566_7788i64)?
+                        defer EncryptedMtp.close(move mtp)
+                        let req = std.bytes.Bytes.new()
+                        let query = blueblood.tl.UsersGetUsers { id: [.InputUserSelf(blueblood.tl.InputUserSelf {})] }
+                        blueblood.tl.UsersGetUsers.encode(query, mut req)?
+                        assert read_u32_le(req.view_of(), 0) == blueblood.tl.CID_UsersGetUsers
+                        let response = std.bytes.Bytes.new()
+                        response.push_u32_le(CID_VECTOR)
+                        response.push_u32_le(1)
+                        blueblood.tl.User.encode(.UserEmpty(blueblood.tl.UserEmpty { id: 42 }), mut response)?
+                        let response_reader = TlCursor.new()
+                        let records = blueblood.tl.UsersGetUsers.decode_result(mut response_reader, response.view_of())?
+                        assert records.len() == 1 && records[0] is .UserEmpty(user) && user.id == 42
+                        let reply = blueblood.tl.MessagesDialogsNotModified { count: 100 }
+                        let answer = std.bytes.Bytes.new()
+                        blueblood.tl.MessagesDialogs.encode(.MessagesDialogsNotModified(reply), mut answer)?
+                        let reader = TlCursor.new()
+                        let result = blueblood.tl.MessagesDialogs.decode(mut reader, answer.view_of())?
+                        assert result is .MessagesDialogsNotModified(data) && data.count == 100
+                        provide { std.sys.MemFs } {
+                            let store = SessionStore { path: "selftest.bin" }
+                            let wrapping: [u8; 32] = [0x48; 32]
+                            store.save(wrapping, 2, 42, mtp)?
+                            let (dc, user, restored) = store.load(wrapping)?
+                            defer EncryptedMtp.close(move restored)
+                            assert dc == 2 && user == 42 && restored.salt == mtp.salt
+                            session_selftest(mut restored, mut srv_ak, req.view_of(), response.view_of())?
+                        }
+
+                        let mc = std.bytes.Bytes.new()
+                        mc.push_u32_le(CID_MSG_CONTAINER)
+                        mc.push_u32_le(0u32)
+                        let cur = TlCursor.with_limits(TlLimits {})
+                        let entries = cur.read_msg_container(mc.view_of())?
+                        assert entries.len() == 0
+                        let wrong = TlCursor.new()
+                        assert (try blueblood.tl.MessagesDialogs.decode(mut wrong, mc.view_of())) is .Err(.UnexpectedConstructor { .. })
+                        std.sys.Stdio.write_out("selftest ok (kernel=$k)\n")?
+                    }
+                    return if ok_self.is_some() { 0u8 } else { 1u8 }
+                }
+                if args.len() < 2 {
+                    std.sys.Stdio.write_out("usage: blueblood <fixtures_dir> <all|bench_name> | gen [--server] [--out <file>] <schema.tl> <root...> | probe-test-dc | probe-test-account | selftest | --version\n") catch { std.sys.IoError { .. } => return 2u8 }
+                    return 2u8
+                }
+                let fixtures_dir = args[0]
+                let mode = args[1]
+                let run_all = mode == "all"
+                let known_modes: Vec<str> = [
+                    "all",
+                    "mtproto_v2_64B_pure", "mtproto_v2_64B_aesni",
+                    "mtproto_v2_4KB_pure", "mtproto_v2_4KB_aesni",
+                    "mtproto_v2_64KB_pure", "mtproto_v2_64KB_aesni",
+                    "mtproto_v2_1MB_pure", "mtproto_v2_1MB_aesni",
+                    "obfuscated_ctr_64KB_pure", "obfuscated_ctr_64KB_awslc",
+                    "transport_full_64KB", "transport_abridged_1KB",
+                    "dh_factorize_pq", "tl_schema_parse", "tl_gzip_unpack_dialogs",
+                    "mtp_envelope_roundtrip_pure", "mtp_envelope_roundtrip_aesni",
+                    "tcp_loopback_rpc_500_pure", "tcp_loopback_rpc_500_aesni",
+                ]
+                if !known_modes.contains(mode) {
+                    std.sys.Stdio.eprintln("blueblood: unknown benchmark '$mode'")
+                    return 2u8
+                }
+
+                let ok: Option<()> = try {
+                    if run_all || mode == "mtproto_v2_64B_pure" {
+                        run_mtproto_v2_pure("mtproto_v2_64B_pure", 64, 10000)?
+                    }
+                    if run_all || mode == "mtproto_v2_64B_aesni" {
+                        run_mtproto_v2_aesni("mtproto_v2_64B_aesni", 64, 50000)?
+                    }
+                    if run_all || mode == "mtproto_v2_4KB_pure" {
+                        run_mtproto_v2_pure("mtproto_v2_4KB_pure", 4096, 1000)?
+                    }
+                    if run_all || mode == "mtproto_v2_4KB_aesni" {
+                        run_mtproto_v2_aesni("mtproto_v2_4KB_aesni", 4096, 10000)?
+                    }
+                    if run_all || mode == "mtproto_v2_64KB_pure" {
+                        run_mtproto_v2_pure("mtproto_v2_64KB_pure", 65536, 100)?
+                    }
+                    if run_all || mode == "mtproto_v2_64KB_aesni" {
+                        run_mtproto_v2_aesni("mtproto_v2_64KB_aesni", 65536, 1000)?
+                    }
+                    if run_all || mode == "mtproto_v2_1MB_pure" {
+                        run_mtproto_v2_pure("mtproto_v2_1MB_pure", 1048576, 10)?
+                    }
+                    if run_all || mode == "mtproto_v2_1MB_aesni" {
+                        run_mtproto_v2_aesni("mtproto_v2_1MB_aesni", 1048576, 100)?
+                    }
+                    if run_all || mode == "obfuscated_ctr_64KB_pure" {
+                        run_obfuscated_ctr_pure(100)?
+                    }
+                    if run_all || mode == "obfuscated_ctr_64KB_awslc" {
+                        run_obfuscated_ctr_awslc(2000)?
+                    }
+                    if run_all || mode == "transport_full_64KB" {
+                        let payload = Vec.filled<u8>(65536, 0x5au8)
+                        let tr = FullTransport.new()
+                        let out = std.bytes.Bytes.with_capacity(65600)
+                        let iters: u64 = 5000
+                        let sum: u64 = 0
+                        let t0 = std.perf.now_ns()
+                        for _ in 0..iters {
+                            out.clear()
+                            tr.pack_into(payload, mut out)
+                            let sp = tr.unpack(out.view_of())?
+                            sum = sum.wrapping_add(sp.end - sp.start)
+                        }
+                        emit_json("transport_full_64KB", iters, std.perf.now_ns() - t0, sum.black_box(), "pack+unpack+crc32")?
+                    }
+                    if run_all || mode == "transport_abridged_1KB" {
+                        let payload = Vec.filled<u8>(1024, 0x5au8)
+                        let tr = AbridgedTransport.new()
+                        let prime = std.bytes.Bytes.new()
+                        let z4 = Vec.filled<u8>(4, 0u8)
+                        tr.pack_into(z4, mut prime)
+
+                        let out = std.bytes.Bytes.with_capacity(1100)
+                        let iters: u64 = 100000
+                        let sum: u64 = 0
+                        let t0 = std.perf.now_ns()
+                        for _ in 0..iters {
+                            out.clear()
+                            tr.pack_into(payload, mut out)
+                            let sp = AbridgedTransport.unpack(out.view_of())?
+                            sum = sum.wrapping_add(sp.end - sp.start)
+                        }
+                        emit_json("transport_abridged_1KB", iters, std.perf.now_ns() - t0, sum.black_box(), "pack+unpack")?
+                    }
+                    if run_all || mode == "dh_factorize_pq" {
+                        let pqs: [u64; 3] = [
+                            1470626929934143021u64,
+                            2363612107535801713u64,
+                            2804275833720261793u64,
+                        ]
+                        let iters: u64 = 200
+                        let sum: u64 = 0
+                        let t0 = std.perf.now_ns()
+                        for _ in 0..iters {
+                            for k in 0..3 {
+                                let pq = pqs[k].black_box()
+                                let .Some((p, q)) = factorize(pq) else { assert false; return 1u8 }
+                                assert p * q == pq
+                                sum = sum.wrapping_add(p ^ q)
+                            }
+                        }
+                        emit_json("dh_factorize_pq", iters, std.perf.now_ns() - t0, sum.black_box(), "3_telegram_64bit_semiprimes_montgomery")?
+                    }
+                    if run_all || mode == "tl_schema_parse" {
+                        let api_tl = std.sys.Fs.read_text(std.path.join(fixtures_dir, "api.tl"))?
+                        let mtproto_tl = std.sys.Fs.read_text(std.path.join(fixtures_dir, "mtproto.tl"))?
+                        let iters: u64 = 50
+                        let sum: u64 = 0
+                        let t0 = std.perf.now_ns()
+                        for _ in 0..iters {
+                            let d1 = parse_tl_schema(api_tl)?
+                            let d2 = parse_tl_schema(mtproto_tl)?
+                            let count = d1.len() + d2.len()
+                            assert count > 1500
+                            for i in 0..d1.len() {
+                                sum = sum.wrapping_add(d1[i].id.to_u64())
+                            }
+                            for i in 0..d2.len() {
+                                sum = sum.wrapping_add(d2[i].id.to_u64())
+                            }
+                        }
+                        emit_json("tl_schema_parse", iters, std.perf.now_ns() - t0, sum.black_box(), "api.tl_298KB+mtproto.tl_full_ast")?
+                    }
+                    if run_all || mode == "tl_gzip_unpack_dialogs" {
+                        let tl_gz = std.sys.Fs.read(std.path.join(fixtures_dir, "dialogs_slice_tl_gz.bin"))?
+                        let iters: u64 = 200
+                        let sum: u64 = 0
+                        let scratch = Vec.with_capacity<u8>(28000)
+                        let t0 = std.perf.now_ns()
+                        for _ in 0..iters {
+                            let outer = TlCursor.new()
+                            let inner = outer.unpack_gzip_into(tl_gz, mut scratch)?
+                            outer.expect_eof(tl_gz)?
+                            let dialogs = blueblood.tl.MessagesDialogs.decode(mut inner, scratch)?
+                            inner.expect_eof(scratch)?
+                            let .MessagesDialogsSlice(s) = dialogs else { return 1u8 }
+                            assert s.dialogs.len() == 100 && s.chats.len() == 50 && s.users.len() == 50
+                            sum = sum.wrapping_add(s.dialogs.len() + s.chats.len() + s.users.len())
+                        }
+                        emit_json("tl_gzip_unpack_dialogs", iters, std.perf.now_ns() - t0, sum.black_box(), "100_dialogs_gzip+generated_layer233")?
+                    }
+                    if run_all || mode == "mtp_envelope_roundtrip_pure" || mode == "mtp_envelope_roundtrip_aesni" {
+                        let raw = make_bench_raw_key()
+                        let req_tl = std.bytes.Bytes.new()
+                        encode_users_get_self(mut req_tl)
+                        let req_bytes = std.bytes.Bytes.into_vec(move req_tl)
+
+                        let plain_srv = std.bytes.Bytes.new()
+                        plain_srv.push_u64_le(0x1122_3344_5566_7788u64)
+                        plain_srv.push_u64_le(0x0102_0304_0506_0708u64)
+                        plain_srv.push_u64_le(0x6700_0000_0000_0001u64)
+                        plain_srv.push_u32_le(1u32)
+                        plain_srv.push_u32_le(32u32)
+                        plain_srv.push_u32_le(CID_RPC_RESULT)
+                        plain_srv.push_u64_le(0x6700_0000_0000_0000u64)
+                        plain_srv.push_u32_le(CID_PONG)
+                        plain_srv.push_u64_le(1u64)
+                        plain_srv.push_u64_le(42u64)
+
+                        let srv_ak = AuthKey.from_bytes(raw)?
+                        defer AuthKey.close(move srv_ak)
+                        let srv_pkt = build_server_packet(mut srv_ak, plain_srv.view_of())?
+
+                        let srv_framed = std.bytes.Bytes.with_capacity(4 + srv_pkt.len())
+                        srv_framed.push_u32_le(srv_pkt.len().to_u32())
+                        srv_framed.push_bytes(srv_pkt)
+                        let srv_vec = std.bytes.Bytes.into_vec(move srv_framed)
+
+                        if run_all || mode == "mtp_envelope_roundtrip_pure" {
+                            let pk = blueblood.unaudited.PureKey.from_bytes(raw)?
+                            defer blueblood.unaudited.PureKey.close(move pk)
+                            let tr = IntermediateTransport.new()
+                            let prime = std.bytes.Bytes.new()
+                            tr.pack_into(Vec.filled<u8>(4, 0u8), mut prime)
+                            let pkt = std.bytes.Bytes.with_capacity(256)
+                            let wire = std.bytes.Bytes.with_capacity(256)
+                            let rx = Vec.filled<u8>(srv_vec.len(), 0u8)
+                            let iters: u64 = 10000
+                            let sum: u64 = 0
+                            let msg_id: u64 = 0x6700_0000_0000_0000u64
+                            let seq: u32 = 0u32
+                            let t0 = std.perf.now_ns()
+                            for _ in 0..iters {
+                                pkt.clear()
+                                wire.clear()
+                                msg_id += 4u64
+                                seq += 2u32
+                                let inner_len = 32 + req_bytes.len()
+                                let pad = 16 + (16 - (inner_len % 16))
+                                let enc_len = inner_len + pad
+                                pkt.reserve(24 + enc_len)
+                                pkt.push_bytes(pk.key_id)
+                                pkt.resize(24, 0u8)
+                                pkt.push_u64_le(0x1122_3344_5566_7788u64)
+                                pkt.push_u64_le(0x0102_0304_0506_0708u64)
+                                pkt.push_u64_le(msg_id)
+                                pkt.push_u32_le(seq - 1u32)
+                                pkt.push_u32_le(req_bytes.len().to_u32())
+                                pkt.push_bytes(req_bytes)
+                                for i in 0..pad {
+                                    pkt.push_byte(0x5au8 ^ i.to_u8())
+                                }
+                                let mk = pk.seal(.ClientToServer, mut pkt.slice_mut(24, 24 + enc_len))
+                                pkt.copy_from_slice(8, mk, 0, 16)
+                                tr.pack_into(pkt.view_of(), mut wire)
+                                sum = sum.wrapping_add(wire.len())
+                                for j in 0..srv_vec.len() {
+                                    rx[j] = srv_vec[j]
+                                }
+                                let sp = IntermediateTransport.unpack(rx)?
+                                pk.open_packet(.ServerToClient, mut rx.items.slice_mut(sp.start, sp.end))?
+                                let pong_cid = read_u32_le(rx, sp.start + 24 + 32 + 12)
+                                assert pong_cid == CID_PONG
+                                sum = sum.wrapping_add(pong_cid.to_u64())
+                            }
+                            emit_json("mtp_envelope_roundtrip_pure", iters, std.perf.now_ns() - t0, sum.black_box(), "pure_pack+unpack")?
+                        }
+                        if run_all || mode == "mtp_envelope_roundtrip_aesni" {
+                            let ak = AuthKey.from_bytes(raw)?
+                            let mtp = EncryptedMtp.new_with_session(move ak, 0x1122_3344_5566_7788i64, 0x0102_0304_0506_0708i64)
+                            defer EncryptedMtp.close(move mtp)
+                            let dec_ak = AuthKey.from_bytes(raw)?
+                            defer AuthKey.close(move dec_ak)
+                            let tr = IntermediateTransport.new()
+                            let prime = std.bytes.Bytes.new()
+                            tr.pack_into(Vec.filled<u8>(4, 0u8), mut prime)
+                            let pkt = std.bytes.Bytes.with_capacity(256)
+                            let wire = std.bytes.Bytes.with_capacity(256)
+                            let rx = Vec.filled<u8>(srv_vec.len(), 0u8)
+                            let iters: u64 = 20000
+                            let sum: u64 = 0
+                            let t0 = std.perf.now_ns()
+                            for _ in 0..iters {
+                                pkt.clear()
+                                wire.clear()
+                                let _ = mtp.pack_request_with_padding(req_bytes, 0x5au8, mut pkt)?
+                                tr.pack_into(pkt.view_of(), mut wire)
+                                sum = sum.wrapping_add(wire.len())
+                                for j in 0..srv_vec.len() {
+                                    rx[j] = srv_vec[j]
+                                }
+                                let sp = IntermediateTransport.unpack(rx)?
+                                dec_ak.open_packet(.ServerToClient, mut rx.items.slice_mut(sp.start, sp.end))?
+                                let pong_cid = read_u32_le(rx, sp.start + 24 + 32 + 12)
+                                assert pong_cid == CID_PONG
+                                sum = sum.wrapping_add(pong_cid.to_u64())
+                            }
+                            emit_json("mtp_envelope_roundtrip_aesni", iters, std.perf.now_ns() - t0, sum.black_box(), "aesni_pack+unpack")?
+                        }
+                    }
+                    if run_all || mode == "tcp_loopback_rpc_500_pure" {
+                        let raw = make_bench_raw_key()
+                        let (ns, sum) = run_tcp_loopback(raw, 500, true)?
+                        emit_json("tcp_loopback_rpc_500_pure", 500, ns, sum.black_box(), "pure_intermediate+mtproto2")?
+                    }
+                    if run_all || mode == "tcp_loopback_rpc_500_aesni" {
+                        let raw = make_bench_raw_key()
+                        let (ns, sum) = run_tcp_loopback(raw, 500, false)?
+                        emit_json("tcp_loopback_rpc_500_aesni", 500, ns, sum.black_box(), "aesni_intermediate+mtproto2")?
+                    }
+                }
+                if ok.is_none() {
+                    std.sys.Stdio.write_out("benchmark error\n") catch { std.sys.IoError { .. } => return 1u8 }
+                    return 1u8
+                }
+                0u8
+            }
+        }
+    }
+}
+
+/// Exercise the same socket and session paths an embedding client uses.
+priv fn session_selftest(mut m: EncryptedMtp, mut server: AuthKey, request: [u8], result: [u8])
+    needs { LibCrypto, std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, TransportError, StreamError, SessionError, ServiceError, TlError } {
+    let (client, peer) = obfuscated_pair()?
+    defer Connection.close(move client)
+    defer Connection.close(move peer)
+    let out = std.bytes.Bytes.new()
+    let req = m.pack_request(request, mut out)?
+    let packet = transfer(mut client, mut peer, out.view_of())?
+    server.open_packet(.ClientToServer, mut packet)?
+    assert read_u64_le(packet, 40) == req && m.in_flight(req)
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(CID_RPC_RESULT)
+    reply.push_u64_le(req)
+    reply.push_bytes(result)
+    let wire = server_message(mut server, m.session_id, m.salt, req + 1, 1, reply.view_of())?
+    let incoming = transfer(mut peer, mut client, wire)?
+    let events = m.receive(mut incoming)?
+    assert events[0] is .Result { body, .. } && std.crypto.ct_eq(body, result)
+    assert !m.in_flight(req) && m.pending_acks() == 1
+    out.clear()
+    assert m.flush_acks(mut out)?
+    let ack = transfer(mut client, mut peer, out.view_of())?
+    server.open_packet(.ClientToServer, mut ack)?
+    assert read_u32_le(ack, 56) == CID_MSGS_ACK && read_u64_le(ack, 68) == req + 1
+
+    out.clear()
+    let ping = m.ping_delay_disconnect(42, 75, mut out)?
+    let probe = transfer(mut client, mut peer, out.view_of())?
+    server.open_packet(.ClientToServer, mut probe)?
+    assert read_u32_le(probe, 56) == CID_PING_DELAY_DISCONNECT
+    let pong = std.bytes.Bytes.new()
+    pong.push_u32_le(CID_PONG)
+    pong.push_u64_le(ping)
+    pong.push_u64_le(read_u64_le(probe, 60))
+    let answer = server_message(mut server, m.session_id, m.salt, ping + 1, 2, pong.view_of())?
+    let frame = transfer(mut peer, mut client, answer)?
+    let replay = frame.clone()
+    let completed = m.receive(mut frame)?
+    assert completed[0] is .Pong { ping_id: 42, .. }
+    assert try { let _ = m.open_packet(mut replay)?; false } catch { SessionError.Replay => true, _ => ? }
+
+    // The server can also initiate a ping.
+    let server_ping = std.bytes.Bytes.new()
+    server_ping.push_u32_le(CID_PING)
+    server_ping.push_u64_le(101)
+    let challenge = server_message(mut server, m.session_id, m.salt, ping + 3, 2, server_ping.view_of())?
+    let probe_frame = transfer(mut peer, mut client, challenge)?
+    let requests = m.receive(mut probe_frame)?
+    let .Ping { id, ping_id, .. } = requests[0] else { fail ServiceError.InvalidReference }
+    out.clear()
+    m.pack_pong(id, ping_id, mut out)?
+    let response = transfer(mut client, mut peer, out.view_of())?
+    server.open_packet(.ClientToServer, mut response)?
+    assert read_u32_le(response, 56) == CID_PONG && read_u64_le(response, 60) == ping + 3
+    assert read_u64_le(response, 68) == 101
+}

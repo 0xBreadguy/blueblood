@@ -1,0 +1,171 @@
+namespace blueblood
+
+test "Layer 233 users.getUsers matches the grammers inputUserSelf wire request" {
+    let packet: Vec<u8> = [
+        0x48, 0xa5, 0x91, 0x0d, 0x15, 0xc4, 0xb5, 0x1c,
+        1, 0, 0, 0, 0x3f, 0xb1, 0xc1, 0xf7,
+    ]
+    let c = TlCursor.new()
+    let request = blueblood.tl.UsersGetUsers.decode(mut c, packet)?
+    c.expect_eof(packet)?
+    assert request.id.len() == 1 && request.id[0] is .InputUserSelf(_)
+    let out = std.bytes.Bytes.new()
+    blueblood.tl.UsersGetUsers.encode(request, mut out)?
+    assert out.into_vec() == packet
+}
+
+test "Layer 233 generated dialogs match grammers and reencode the complete fixture" {
+    provide { std.sys.Host } {
+        let packet = std.sys.Fs.read("fixtures/dialogs_slice_tl_gz.bin")?
+        let raw: Vec<u8> = []
+        let outer = TlCursor.new()
+        let c = outer.unpack_gzip_into(packet, mut raw)?
+        outer.expect_eof(packet)?
+        assert raw == std.sys.Fs.read("fixtures/dialogs_slice.bin")?
+        let result = blueblood.tl.MessagesDialogs.decode(mut c, raw)?
+        c.expect_eof(raw)?
+        let out = std.bytes.Bytes.new()
+        blueblood.tl.MessagesDialogs.encode(result, mut out)?
+        assert out.into_vec() == raw
+        let .MessagesDialogsSlice(slice) = result else { fail TlError.UnexpectedEof }
+        assert slice.count == 1500
+        assert slice.dialogs.len() == 100 && slice.messages.len() == 100
+        assert slice.chats.len() == 50 && slice.users.len() == 50
+        for chat in slice.chats { assert chat is .Channel(_) }
+        for user in slice.users { assert user is .UserData(_) }
+        for message in slice.messages { assert message is .MessageData(_) }
+        // The final field is exactly the Vector<User> returned by users.getUsers.
+        let users = std.bytes.Bytes.new()
+        blueblood.tl.UsersGetUsers.encode_result(slice.users, mut users)?
+        let start = raw.len() - users.len()
+        assert users.into_vec() == raw.slice(start, raw.len())
+        let reader = TlCursor.new()
+        let tail = raw.view_of()[start..raw.len()]
+        let records = blueblood.tl.UsersGetUsers.decode_result(mut reader, tail)?
+        reader.expect_eof(tail)?
+        assert records.len() == 50
+    }
+}
+
+test "Layer 233 generated source stays in sync with the schema and roots" {
+    provide { std.sys.Host } {
+        let defs = parse_tl_schema(std.sys.Fs.read_text("fixtures/api.tl")?)?
+        let cfg = CodegenConfig {
+            target_namespace: "blueblood.tl",
+            roots: [
+                "initConnection", "invokeWithLayer", "invokeWithoutUpdates", "help.getConfig", "help.getNearestDc", "users.getUsers", "contacts.resolveUsername",
+                "auth.sendCode", "auth.resendCode", "auth.signIn", "auth.signUp", "auth.importBotAuthorization", "account.getPassword", "auth.checkPassword", "auth.exportAuthorization", "auth.importAuthorization", "auth.logOut",
+                "messages.Dialogs", "messages.getDialogs", "messages.getPeerDialogs", "messages.getHistory", "messages.getMessages", "channels.getMessages",
+                "messages.sendMessage", "messages.sendMedia", "messages.editMessage", "messages.forwardMessages", "messages.deleteMessages", "channels.deleteMessages", "messages.readHistory", "channels.readHistory",
+                "upload.getFile", "upload.saveFilePart", "upload.saveBigFilePart",
+                "updates.getState", "updates.getDifference", "updates.getChannelDifference",
+            ],
+        }
+        assert generate_blood_module(defs, cfg)? == std.sys.Fs.read_text("src/layer233.blood")?
+        cfg.side = .Server
+        assert generate_blood_module(defs, cfg)? == std.sys.Fs.read_text("tests/layer233_server_tests.blood")?
+    }
+}
+
+test "Layer 233 alternate peer, message, chat and user variants survive a full round trip" {
+    let data = blueblood.tl.MessagesDialogsData {
+        dialogs: [],
+        messages: [
+            .MessageEmpty(blueblood.tl.MessageEmpty {
+                id: -1, peer_id: .Some(.PeerChat(blueblood.tl.PeerChat { chat_id: 42 })),
+            }),
+            .MessageEmpty(blueblood.tl.MessageEmpty { id: 2, peer_id: .None }),
+        ],
+        chats: [
+            .ChatForbidden(blueblood.tl.ChatForbidden { id: -7, title: "🥖" }),
+            .ChatEmpty(blueblood.tl.ChatEmpty { id: 2 }),
+        ],
+        users: [.UserEmpty(blueblood.tl.UserEmpty { id: 13 })],
+    }
+    let out = std.bytes.Bytes.new()
+    blueblood.tl.MessagesDialogs.encode(.MessagesDialogsData(data), mut out)?
+    let c = TlCursor.new()
+    let decoded = blueblood.tl.MessagesDialogs.decode(mut c, out.view_of())?
+    c.expect_eof(out.view_of())?
+    let copy = std.bytes.Bytes.new()
+    blueblood.tl.MessagesDialogs.encode(decoded, mut copy)?
+    assert copy.into_vec() == out.into_vec()
+    let .MessagesDialogsData(s) = decoded else { fail TlError.UnexpectedEof }
+    assert s.messages[0] is .MessageEmpty(m) && m.id == -1 && m.peer_id is .Some(.PeerChat(peer)) && peer.chat_id == 42
+    assert s.messages[1] is .MessageEmpty(empty) && empty.peer_id.is_none()
+    assert s.chats[0] is .ChatForbidden(chat) && chat.id == -7 && chat.title == "🥖"
+    assert s.chats[1] is .ChatEmpty(_)
+    assert s.users[0] is .UserEmpty(user) && user.id == 13
+}
+
+test "Layer 233 shared flags and flags2 use independent words and preserve field order" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_le(blueblood.tl.CID_MessageData)
+    wire.push_u32_le(1u32 << 10)
+    wire.push_u32_le((1u32 << 1) | (1u32 << 2))
+    wire.push_u32_le(27)
+    wire.push_u32_le(blueblood.tl.CID_PeerUser)
+    wire.push_u64_le(456)
+    wire.push_u32_le(123)
+    write_tl_str(mut wire, "ok")?
+    wire.push_u32_le(101)
+    wire.push_u32_le(32)
+    wire.push_u64_le(0x1122334455667788)
+    let c = TlCursor.new()
+    let message = blueblood.tl.Message.decode(mut c, wire.view_of())?
+    c.expect_eof(wire.view_of())?
+    let out = std.bytes.Bytes.new()
+    blueblood.tl.Message.encode(message, mut out)?
+    assert out.into_vec() == wire.into_vec()
+    let .MessageData(m) = message else { fail TlError.UnexpectedEof }
+    assert m.offline && !m.out
+    assert m.effect is .Some(0x1122334455667788)
+    assert m.views is .Some(101) && m.forwards is .Some(32)
+    m.forwards = .None
+    let bad = std.bytes.Bytes.new()
+    assert (try blueblood.tl.Message.encode(.MessageData(m), mut bad)) is .Err(.InconsistentFlags { bit: 10 })
+}
+
+test "Layer 233 recursive vector elements unwind depth on every truncated prefix" {
+    let nested = blueblood.tl.InputPeerUserFromMessage {
+        peer: Box.new<blueblood.tl.InputPeer>(.InputPeerSelf(blueblood.tl.InputPeerSelf {})),
+        msg_id: 5, user_id: 111,
+    }
+    let user = blueblood.tl.InputUserFromMessage {
+        peer: Box.new<blueblood.tl.InputPeer>(.InputPeerUserFromMessage(nested)),
+        msg_id: 8, user_id: 222,
+    }
+    let wire = std.bytes.Bytes.new()
+    blueblood.tl.UsersGetUsers.encode(blueblood.tl.UsersGetUsers { id: [.InputUserFromMessage(user)] }, mut wire)?
+    let buf = wire.view_of()
+    for n in 0..buf.len() {
+        let c = TlCursor.new()
+        assert (try blueblood.tl.UsersGetUsers.decode(mut c, buf[0..n])) is .Err(_)
+        assert c.depth == 0
+    }
+    let limited = TlCursor.with_limits(TlLimits { max_depth: 3 })
+    assert (try blueblood.tl.UsersGetUsers.decode(mut limited, buf)) is .Err(.DepthExceeded { max_depth: 3 })
+    assert limited.depth == 0
+    let c = TlCursor.with_limits(TlLimits { max_depth: 4, max_prealloc_elems: 0 })
+    let decoded = blueblood.tl.UsersGetUsers.decode(mut c, buf)?
+    assert c.depth == 0
+    let out = std.bytes.Bytes.new()
+    blueblood.tl.UsersGetUsers.encode(decoded, mut out)?
+    assert out.into_vec() == wire.into_vec()
+}
+
+test "Layer 233 vector preflight uses the shortest constructor, including dialogCommunity" {
+    assert blueblood.tl.Dialog.MIN_WIRE_BYTES == 24
+    assert blueblood.tl.DialogData.MIN_WIRE_BYTES == 56
+    assert blueblood.tl.Message.MIN_WIRE_BYTES == 12
+    assert blueblood.tl.MessageData.MIN_WIRE_BYTES == 36
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_le(blueblood.tl.CID_MessagesDialogsSlice)
+    wire.push_u32_le(1)
+    wire.push_u32_le(CID_VECTOR)
+    wire.push_u32_le(2)
+    wire.push_bytes([0u8; 47])
+    let c = TlCursor.new()
+    assert (try blueblood.tl.MessagesDialogs.decode(mut c, wire.view_of())) is .Err(.CountExceedsRemaining { count: 2, remaining: 47, min_elem_bytes: 24 })
+    assert c.depth == 0
+}

@@ -1,0 +1,534 @@
+namespace blueblood
+
+// ============================================================================
+// End to end, offline: `with_client`, the pool, `OpenStore` on a real disk and AWS-LC on the
+// client's side, against the scripted DCs in `mock_dc_tests.blood` over 127.0.0.1.
+// ============================================================================
+
+priv const UPDATE_WAIT_NS: u64 = 5_000_000_000
+
+/// Joins both sides. The server's reason comes first, since a client only sees that it hung up.
+priv fn settle<T: std.Clone>(client: Result<Result<T, ClientError>, ClientError>, move server: std.tasks.Task<MockLog, MockError>)
+    -> (T, MockLog) needs { std.tasks.Tasks, std.test.Asserts } fails { MockError, ClientError } {
+    let failed: Option<ClientError> = match client {
+        .Err(e) | .Ok(.Err(e)) => .Some(e.clone())
+        .Ok(.Ok(_)) => .None
+    }
+    // A client that gave up leaves the script unfinished, so the server would wait forever.
+    if failed is .Some(e) && !std.tasks.Task.is_finished(server) {
+        std.tasks.Task.cancel(move server)
+        fail e
+    }
+    let log = match move std.tasks.Task.join(move server) {
+        .Ok(log) => log
+        .Err(e) => {
+            std.test.assert_eq("mock server: ${e.why}", false, true)
+            fail e
+        }
+    }
+    match client {
+        .Ok(.Ok(value)) => (value.clone(), move log)
+        .Err(e) | .Ok(.Err(e)) => fail e.clone()
+    }
+}
+
+priv fn bot_login(home: i32) -> MockStep {
+    let tl = mock_tl { mut out => try blueblood.tl.AuthImportBotAuthorization.encode_result(mock_authorization(), mut out) }
+    step(home, blueblood.tl.CID_AuthImportBotAuthorization, .Body { tl: tl })
+}
+
+priv fn document(id: i64) -> blueblood.tl.InputFileLocation {
+    .InputDocumentFileLocation(blueblood.tl.InputDocumentFileLocation { id: id, access_hash: 9, file_reference: [1], thumb_size: "" })
+}
+
+priv fn dc_ids(s: SessionSnapshot) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for d in s.dcs { ids.push(d.dc_id) }
+    ids
+}
+
+/// Whether `user` reaches the file well before a batched save would be due.
+priv fn saved_user(path: str, key: [u8; 32], user: i64, trust: [u8; 32]) -> bool needs { std.sys.Fs, std.tasks.Tasks, LibCrypto }
+    fails { std.sys.IoError, StoreError, CryptoError } {
+    for _ in 0..80 {
+        let snap = read_snapshot(path, key, trust) catch {
+            std.sys.IoError { kind: .NotFound, .. } => SessionSnapshot.empty()
+            _ => ?
+        }
+        let found = snap.user_id == user && snap.home_dc != 0
+        SessionSnapshot.close(move snap)
+        if found { return true }
+        std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled {} => return false }
+    }
+    false
+}
+
+test "e2e: a fresh login migrates DCs, solves 2FA with SRP and persists the account" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let dir = std.test.TempDir.with_prefix("blueblood-e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        let cloud = mock_cloud(0, listeners)?
+        let path = dir.join("session")?
+        let cfg = mock_client_config(cloud, 1, path)?
+        let trust = trust_tag(cfg.test_mode, cfg.server_keys)?
+        let code = blueblood.tl.AuthSentCode.AuthSentCodeData(blueblood.tl.AuthSentCodeData {
+            r#type: .AuthSentCodeTypeApp(blueblood.tl.AuthSentCodeTypeApp { length: 5 }),
+            phone_code_hash: "hash", next_type: .None, timeout: .None,
+        })
+        let script: Vec<MockStep> = [
+            step(1, blueblood.tl.CID_InvokeWithLayer, .NewSalt),
+            step(1, blueblood.tl.CID_AuthSendCode, .Error { code: 303, message: "PHONE_MIGRATE_2" }),
+            step(2, blueblood.tl.CID_AuthSendCode, .Body { tl: mock_tl { mut out => try blueblood.tl.AuthSendCode.encode_result(code, mut out) } }),
+            step(2, blueblood.tl.CID_AuthSignIn, .Error { code: 401, message: "SESSION_PASSWORD_NEEDED" }),
+            step(2, blueblood.tl.CID_AccountGetPassword, .SrpChallenge { id: 11 }),
+            step(2, blueblood.tl.CID_AuthCheckPassword, .Error { code: 400, message: "SRP_ID_INVALID" }),
+            step(2, blueblood.tl.CID_AccountGetPassword, .SrpChallenge { id: 12 }),
+            step(2, blueblood.tl.CID_AuthCheckPassword, .SrpCheck),
+        ]
+        scope {
+            let server = fork { mock_serve(cloud, listeners, script)? }
+            let ran = try with_client(cfg) { c, _notices => try {
+                let token = c.request_login_code("+15550001")?
+                assert token.phone_code_hash == "hash" && c.known_home_dc() == 2
+                assert c.sign_in(token, "12345")? == .PasswordRequired
+                assert c.signed_in_user() == 0
+                assert c.check_password(srp_password())? == MOCK_USER
+                // The login reaches the disk at once, and nobody else can open the session meanwhile.
+                let on_disk: Option<bool> = try saved_user(path, [0x6b; 32], MOCK_USER, trust)
+                assert on_disk == .Some(true)
+                let refused: Option<Option<StoreError>> = try store_test_refusal(path, [0x6b; 32])
+                assert refused == .Some(.Some(.Locked))
+                c.signed_in_user()
+            } }
+            let (user, log) = settle(ran, move server)?
+            assert user == MOCK_USER
+            assert log.handshakes == [1, 2]
+            // The rejected initConnection is wrapped again before anything else goes out.
+            assert log.inits == [1, 2] && read_u32_le(log.seen[0].body, 0) == blueblood.tl.CID_InvokeWithLayer
+        }
+        let telegram = cfg.clone()
+        telegram.server_keys.clear()
+        assert (try with_client(telegram) { _c, _notices => 0u64 }) == .Err(.Store { error: .AuthenticationFailed })
+        let (store, saved) = OpenStore.open(path, [0x6b; 32], trust)?
+        defer OpenStore.close(move store)
+        defer SessionSnapshot.close(move saved)
+        assert saved.home_dc == 2 && saved.user_id == MOCK_USER && dc_ids(saved) == [1, 2]
+        assert saved.peers == [PeerHash { key: PeerKey { kind: .User, id: MOCK_USER }, access_hash: 990_042, min: false }]
+        assert saved.dcs[1].endpoints.len() == 1 && saved.dcs[1].endpoints[0].port == cloud.ports[1]
+        assert saved.dcs[0].auth_key.expose_bytes().to_vec() != saved.dcs[1].auth_key.expose_bytes().to_vec()
+    }
+}
+
+test "e2e: dialogs and history fill the peer cache, and one random_id survives a flood wait and a dropped connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let dir = std.test.TempDir.with_prefix("blueblood-e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        let cloud = mock_cloud(0, listeners)?
+        let cfg = mock_client_config(cloud, 2, dir.join("session")?)?
+        let user = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 10 })
+        let channel = blueblood.tl.Peer.PeerChannel(blueblood.tl.PeerChannel { channel_id: 20 })
+        let chat = blueblood.tl.Peer.PeerChat(blueblood.tl.PeerChat { chat_id: 30 })
+        let page1 = blueblood.tl.MessagesDialogs.MessagesDialogsSlice(blueblood.tl.MessagesDialogsSlice {
+            count: 3, dialogs: [make_test_dialog(user, 100), make_test_dialog(channel, 200)],
+            messages: [make_test_message(100, user, 5000, "a"), make_test_message(200, channel, 4000, "b")],
+            chats: [make_test_channel(20, .Some(2020), false)], users: [make_test_user(10, .Some(1010), false)],
+        })
+        // The second page only has a `min` view of user 10, whose hash must not replace the full one.
+        let page2 = blueblood.tl.MessagesDialogs.MessagesDialogsData(blueblood.tl.MessagesDialogsData {
+            dialogs: [make_test_dialog(chat, 300)], messages: [make_test_message(300, chat, 3000, "c")],
+            chats: [make_test_basic_chat(30)], users: [make_test_user(10, .Some(-1), true)],
+        })
+        let newer = blueblood.tl.MessagesMessages.MessagesChannelMessages(blueblood.tl.MessagesChannelMessages {
+            inexact: false, pts: 90, count: 3, offset_id_offset: .None,
+            messages: [make_test_message(200, channel, 4000, "b"), make_test_message(199, channel, 3999, "a")],
+            topics: [], chats: [], users: [make_test_user(11, .Some(1111), true)],
+        })
+        let older = blueblood.tl.MessagesMessages.MessagesMessagesData(blueblood.tl.MessagesMessagesData {
+            messages: [make_test_message(150, channel, 3500, "first")], topics: [], chats: [], users: [],
+        })
+        let sent = blueblood.tl.Updates.UpdateShortSentMessage(blueblood.tl.UpdateShortSentMessage {
+            out: true, id: 101, pts: 12, pts_count: 1, date: 6000, media: .None, entities: .None, ttl_period: .None,
+        })
+        let three = blueblood.tl.MessagesAffectedMessages { pts: 50, pts_count: 3 }
+        let one = blueblood.tl.MessagesAffectedMessages { pts: 13, pts_count: 1 }
+        let script: Vec<MockStep> = [
+            bot_login(2),
+            step(2, blueblood.tl.CID_MessagesGetDialogs, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(page1, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesGetDialogs, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(page2, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesGetHistory, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetHistory.encode_result(newer, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesGetHistory, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetHistory.encode_result(older, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesSendMessage, .Error { code: 420, message: "FLOOD_WAIT_1" }),
+            step(2, blueblood.tl.CID_MessagesSendMessage, .HangUp),
+            step(2, blueblood.tl.CID_MessagesSendMessage, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesSendMessage.encode_result(sent, mut out) } }),
+            step(2, blueblood.tl.CID_ChannelsDeleteMessages, .Body { tl: mock_tl { mut out => try blueblood.tl.ChannelsDeleteMessages.encode_result(three, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesDeleteMessages, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesDeleteMessages.encode_result(one, mut out) } }),
+        ]
+        scope {
+            let server = fork { mock_serve(cloud, listeners, script)? }
+            let ran = try with_client(cfg) { c, _notices => try {
+                assert c.bot_sign_in("17:token")? == MOCK_USER
+                let dialogs = c.iter_dialogs(.None)
+                let peers: Vec<PeerKey> = []
+                while dialogs.next(mut c)? is .Some(d) {
+                    if d is .DialogData(data) { peers.push(peer_to_key(data.peer)) }
+                }
+                let alice = PeerKey { kind: .User, id: 10 }
+                let news = PeerKey { kind: .Channel, id: 20 }
+                let group = PeerKey { kind: .Chat, id: 30 }
+                assert peers == [alice, news, group]
+                assert c.peers.get(alice) == .Some(PeerHash { key: alice, access_hash: 1010, min: false })
+
+                c.updates.set_channel_pts(news.id, 42)
+                let history = c.iter_messages(news, .None)
+                let ids: Vec<i32> = []
+                while history.next(mut c)? is .Some(m) { ids.push(message_id_of(m)) }
+                assert ids == [200, 199, 150]
+                assert c.updates.channel_pts(news.id) == .Some(42)
+                assert c.peers.get(PeerKey { kind: .User, id: 11 }) is .Some(h) && h.min
+
+                let updates = c.send_message(alice, "hello")?
+                assert updates is .UpdateShortSentMessage(m) && m.id == 101
+                assert c.delete_messages(news, [200, 199, 150], true)? == 3
+                assert c.delete_messages(group, [300], true)? == 1
+            } }
+            let ((), log) = settle(ran, move server)?
+            // Three transmissions of the same bytes, so the same random_id: Telegram drops duplicates.
+            let sends = log_requests(log, blueblood.tl.CID_MessagesSendMessage)
+            assert sends.len() == 3 && sends[0] == sends[1] && sends[1] == sends[2]
+            let cur = TlCursor.new()
+            let first = blueblood.tl.MessagesSendMessage.decode(mut cur, sends[0])?
+            assert first.random_id != 0 && first.message == "hello"
+            assert first.peer.view() is .InputPeerUser(p) && p.access_hash == 1010
+            // Reconnecting reuses the key but has to introduce the client again.
+            assert log.handshakes == [2] && log.inits == [2, 2]
+            let pages = log_requests(log, blueblood.tl.CID_MessagesGetDialogs)
+            let pc = TlCursor.new()
+            let next = blueblood.tl.MessagesGetDialogs.decode(mut pc, pages[1])?
+            assert next.offset_id == 200 && next.offset_date == 4000
+            assert next.offset_peer.view() is .InputPeerChannel(ch) && ch.access_hash == 2020
+        }
+    }
+}
+
+priv fn upload_sample() -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(700_000)
+    for i in 0..700_000u64 { data.push(((i * 31 + (i >> 8) * 7 + 5) & 0xff).to_u8()) }
+    data
+}
+
+test "e2e: a file uploads whole, and a download follows FILE_MIGRATE to DC 4 without losing its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let dir = std.test.TempDir.with_prefix("blueblood-e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        let cloud = mock_cloud(1_300_000, listeners)?
+        let cfg = mock_client_config(cloud, 2, dir.join("session")?)?
+        let redirect = blueblood.tl.UploadFile.UploadFileCdnRedirect(blueblood.tl.UploadFileCdnRedirect {
+            dc_id: 203, file_token: [1], encryption_key: Vec.filled<u8>(32, 0), encryption_iv: Vec.filled<u8>(16, 0), file_hashes: [],
+        })
+        let script: Vec<MockStep> = [
+            bot_login(2),
+            step(2, blueblood.tl.CID_UploadSaveFilePart, .SavePart),
+            step(2, blueblood.tl.CID_UploadSaveFilePart, .SavePart),
+            step(2, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(2, blueblood.tl.CID_UploadGetFile, .Error { code: 303, message: "FILE_MIGRATE_4" }),
+            step(4, blueblood.tl.CID_UploadGetFile, .Error { code: 401, message: "AUTH_KEY_UNREGISTERED" }),
+            step(2, blueblood.tl.CID_AuthExportAuthorization, .Export),
+            step(4, blueblood.tl.CID_AuthImportAuthorization, .Import),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(4, blueblood.tl.CID_UploadGetFile, .Body { tl: mock_tl { mut out => try blueblood.tl.UploadGetFile.encode_result(redirect, mut out) } }),
+            // A DC can also forget the account, and says so instead of migrating.
+            step(4, blueblood.tl.CID_UploadGetFile, .Error { code: 401, message: "AUTH_KEY_UNREGISTERED" }),
+            step(2, blueblood.tl.CID_AuthExportAuthorization, .Export),
+            step(4, blueblood.tl.CID_AuthImportAuthorization, .Import),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+        ]
+        let data = upload_sample()
+        scope {
+            let server = fork { mock_serve(cloud, listeners, script)? }
+            let ran = try with_client(cfg) { c, _notices => try {
+                let _ = c.bot_sign_in("17:token")?
+                let file = c.upload_bytes("sample.bin", data)?
+                // From Python's hashlib.
+                assert file is .InputFileData(f) && f.parts == 2 && f.md5_checksum == "4f7e50eb0f7cd90dd92d120c1a2a99a1"
+                let copy = c.download_location(document(1), .None, 2 * DOWNLOAD_BOUNDARY)?
+                assert copy == cloud.file
+                assert (try c.download_location(document(2), .Some(4), DOWNLOAD_BOUNDARY)) == .Err(.CdnUnsupported)
+                let plan = DownloadPlan.new(4096, 4096)?
+                assert (try c.download_location_with_plan(document(1), .Some(4), plan)) is .Err(.InvalidState { .. })
+            } }
+            let ((), log) = settle(ran, move server)?
+            assert log.uploaded == data
+            assert log.handshakes == [2, 4]
+            let ranges: Vec<(i32, i64, i32)> = []
+            for s in log.seen {
+                if read_u32_le(s.body, 0) != blueblood.tl.CID_UploadGetFile { continue }
+                let cur = TlCursor.new()
+                let req = blueblood.tl.UploadGetFile.decode(mut cur, s.body)?
+                assert !req.cdn_supported
+                ranges.push((s.dc, req.offset, req.limit))
+            }
+            // DC 4 starts at the very chunk DC 2 refused.
+            assert ranges == [(2, 0, 524_288), (2, 524_288, 524_288), (4, 524_288, 524_288),
+                (4, 524_288, 524_288), (4, 1_048_576, 524_288),
+                (4, 0, 524_288), (4, 0, 4096), (4, 0, 4096), (4, 4096, 4096)]
+        }
+    }
+}
+
+test "e2e: a gap is recovered, and a restart resumes every key, peer and checkpoint until logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let dir = std.test.TempDir.with_prefix("blueblood-e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        let cloud = mock_cloud(5000, listeners)?
+        let path = dir.join("session")?
+        let cfg = mock_client_config(cloud, 2, path)?
+        let user = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: 10 })
+        let state = blueblood.tl.UpdatesState { pts: 100, qts: 1, date: 5000, seq: 10, unread_count: 0 }
+        // The server is at 105 and the client at 100, so four events are missing.
+        let push = blueblood.tl.Updates.UpdateShort(blueblood.tl.UpdateShort { date: 5005,
+            update: .UpdateDeleteMessages(blueblood.tl.UpdateDeleteMessages { messages: [1], pts: 105, pts_count: 1 }) })
+        let half = blueblood.tl.UpdatesDifference.UpdatesDifferenceSlice(blueblood.tl.UpdatesDifferenceSlice {
+            new_messages: [make_test_message(41, user, 5001, "one")], new_encrypted_messages: [], other_updates: [], chats: [],
+            users: [make_test_user(10, .Some(1010), false)],
+            intermediate_state: blueblood.tl.UpdatesState { pts: 103, qts: 1, date: 5003, seq: 11, unread_count: 0 },
+        })
+        let rest = blueblood.tl.UpdatesDifference.UpdatesDifferenceData(blueblood.tl.UpdatesDifferenceData {
+            new_messages: [make_test_message(42, user, 5004, "two")], new_encrypted_messages: [], other_updates: [], chats: [], users: [],
+            state: blueblood.tl.UpdatesState { pts: 105, qts: 1, date: 5005, seq: 12, unread_count: 0 },
+        })
+        let nothing = blueblood.tl.UpdatesDifference.UpdatesDifferenceEmpty(blueblood.tl.UpdatesDifferenceEmpty { date: 5010, seq: 12 })
+        let state_step = step(2, blueblood.tl.CID_UpdatesGetState, .Body { tl: mock_tl { mut out => try blueblood.tl.UpdatesGetState.encode_result(state, mut out) } })
+        state_step.push = .Some(mock_tl { mut out => try blueblood.tl.Updates.encode(push, mut out) })
+        let me: Vec<blueblood.tl.User> = [make_test_user(MOCK_USER, .Some(990_042), false)]
+        let resumed = step(2, blueblood.tl.CID_UsersGetUsers, .Body { tl: mock_tl { mut out => try blueblood.tl.UsersGetUsers.encode_result(me, mut out) } })
+        resumed.new_session = true
+        let script: Vec<MockStep> = [
+            bot_login(2),
+            step(2, blueblood.tl.CID_UploadGetFile, .Error { code: 303, message: "FILE_MIGRATE_4" }),
+            step(4, blueblood.tl.CID_UploadGetFile, .Error { code: 401, message: "AUTH_KEY_UNREGISTERED" }),
+            step(2, blueblood.tl.CID_AuthExportAuthorization, .Export),
+            step(4, blueblood.tl.CID_AuthImportAuthorization, .Import),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            state_step,
+            step(2, blueblood.tl.CID_UpdatesGetDifference, .Body { tl: mock_tl { mut out => try blueblood.tl.UpdatesGetDifference.encode_result(half, mut out) } }),
+            step(2, blueblood.tl.CID_UpdatesGetDifference, .Body { tl: mock_tl { mut out => try blueblood.tl.UpdatesGetDifference.encode_result(rest, mut out) } }),
+            // The restart.
+            resumed,
+            step(2, blueblood.tl.CID_UpdatesGetDifference, .Body { tl: mock_tl { mut out => try blueblood.tl.UpdatesGetDifference.encode_result(nothing, mut out) } }),
+            step(2, blueblood.tl.CID_UploadGetFile, .Error { code: 303, message: "FILE_MIGRATE_4" }),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(2, blueblood.tl.CID_AuthLogOut, .Error { code: 401, message: "AUTH_KEY_UNREGISTERED" }),
+        ]
+        scope {
+            let server = fork { mock_serve(cloud, listeners, script)? }
+            let first = try with_client(cfg) { c, notices => try {
+                let _ = c.bot_sign_in("17:token")?
+                assert c.download_location(document(1), .None, 8192)? == cloud.file
+                let _ = c.init_updates()?
+                let .Ok(notice) = notices.recv_timeout(UPDATE_WAIT_NS) else { fail ClientError.InvalidState { detail: "no push" } }
+                assert notice is .Message { .. }
+                let updates = c.process_notice(notice)?
+                assert updates.len() == 2 && updates[1] is .UpdateNewMessage(m) && message_id_of(m.message) == 42
+                c.ack_updates()
+                c.updates.committed_state()
+            } }
+            let restarted = try with_client(cfg) { c, notices => try {
+                // All of this comes from the file: no request has gone out yet.
+                assert c.signed_in_user() == MOCK_USER && c.known_home_dc() == 2
+                assert c.peers.get(PeerKey { kind: .User, id: 10 }) is .Some(h) && h.access_hash == 1010
+                let resumed_at = c.updates.committed_state()
+                assert user_id_of(c.get_me()?) == MOCK_USER
+                let .Ok(notice) = notices.recv_timeout(UPDATE_WAIT_NS) else { fail ClientError.InvalidState { detail: "no notice" } }
+                assert notice == .NewSession { dc_id: 2 }
+                assert c.process_notice(notice)?.is_empty()
+                c.ack_updates()
+                assert c.download_location(document(1), .None, 8192)? == cloud.file
+                c.log_out()?
+                assert c.signed_in_user() == 0 && !c.updates.is_initialized()
+                resumed_at
+            } }
+            let (again, log) = settle(restarted, move server)?
+            let checkpoint = (first?)?
+            assert checkpoint.pts == 105 && checkpoint.seq == 12 && again == checkpoint
+            assert log.handshakes == [2, 4]
+            let points: Vec<i32> = []
+            for body in log_requests(log, blueblood.tl.CID_UpdatesGetDifference) {
+                let cur = TlCursor.new()
+                points.push(blueblood.tl.UpdatesGetDifference.decode(mut cur, body)?.pts)
+            }
+            assert points == [100, 103, 105]
+        }
+        // Nothing that belongs to the account survives a logout.
+        let (store, after) = OpenStore.open(path, [0x6b; 32], trust_tag(cfg.test_mode, cfg.server_keys)?)?
+        defer OpenStore.close(move store)
+        defer SessionSnapshot.close(move after)
+        assert after.user_id == 0 && after.dcs.is_empty() && after.peers.is_empty() && after.updates.is_none()
+    }
+}
+
+test "e2e: probe-test-account exercises every account feature and cleans up after itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        let cloud = mock_cloud(5000, listeners)?
+        let cfg = mock_client_config(cloud, 2, "")?
+        // The probes keep no session.
+        cfg.store_path = .None
+        cfg.store_key = .None
+        let me = blueblood.tl.Peer.PeerUser(blueblood.tl.PeerUser { user_id: MOCK_USER })
+        let users: Vec<blueblood.tl.User> = [make_test_user(MOCK_USER, .Some(990_042), false)]
+        let code = blueblood.tl.AuthSentCode.AuthSentCodeData(blueblood.tl.AuthSentCodeData {
+            r#type: .AuthSentCodeTypeApp(blueblood.tl.AuthSentCodeTypeApp { length: 5 }),
+            phone_code_hash: "hash", next_type: .None, timeout: .None,
+        })
+        let found = blueblood.tl.ContactsResolvedPeer { peer: me, chats: [], users: users.clone() }
+        let state = blueblood.tl.UpdatesState { pts: 100, qts: 1, date: 5000, seq: 10, unread_count: 0 }
+        let dialogs = blueblood.tl.MessagesDialogs.MessagesDialogsData(blueblood.tl.MessagesDialogsData {
+            dialogs: [make_test_dialog(me, 40)], messages: [make_test_message(40, me, 4000, "a")], chats: [], users: users.clone(),
+        })
+        let sent = blueblood.tl.Updates.UpdatesData(blueblood.tl.UpdatesData {
+            updates: [.UpdateMessageID(blueblood.tl.UpdateMessageID { id: 41, random_id: 0 })], users: [], chats: [], date: 5001, seq: 0,
+        })
+        let edited = blueblood.tl.Updates.UpdatesData(blueblood.tl.UpdatesData { updates: [], users: [], chats: [], date: 5002, seq: 0 })
+        // Saved Messages also holds an old document, stored on DC 4.
+        let old = make_test_message(39, me, 3900, "")
+        if old is .MessageData(m) {
+            let kept = m.clone()
+            kept.media = .Some(Box.new(.MessageMediaDocument(blueblood.tl.MessageMediaDocument {
+                nopremium: false, spoiler: false, video: false, round: false, voice: false,
+                document: .Some(.DocumentData(blueblood.tl.DocumentData {
+                    id: 1, access_hash: 9, file_reference: [1], date: 3900, mime_type: "text/plain", size: 5000,
+                    thumbs: .None, video_thumbs: .None, dc_id: 4, attributes: [],
+                })),
+                alt_documents: .None, video_cover: .None, video_timestamp: .None, ttl_seconds: .None,
+            })))
+            old = .MessageData(kept)
+        }
+        let history = blueblood.tl.MessagesMessages.MessagesMessagesData(blueblood.tl.MessagesMessagesData {
+            messages: [make_test_message(41, me, 5001, "blueblood probe, edited"), old], topics: [], chats: [], users: [],
+        })
+        let affected = blueblood.tl.MessagesAffectedMessages { pts: 102, pts_count: 1 }
+        let bye = blueblood.tl.AuthLoggedOut { future_auth_token: .None }
+        let login = step(2, blueblood.tl.CID_AuthSendCode, .Body { tl: mock_tl { mut out => try blueblood.tl.AuthSendCode.encode_result(code, mut out) } })
+        let script: Vec<MockStep> = [
+            login,
+            step(2, blueblood.tl.CID_AuthSignIn, .Error { code: 401, message: "SESSION_PASSWORD_NEEDED" }),
+            step(2, blueblood.tl.CID_AccountGetPassword, .SrpChallenge { id: 21 }),
+            step(2, blueblood.tl.CID_AuthCheckPassword, .SrpCheck),
+            step(2, blueblood.tl.CID_UsersGetUsers, .Body { tl: mock_tl { mut out => try blueblood.tl.UsersGetUsers.encode_result(users, mut out) } }),
+            step(2, blueblood.tl.CID_ContactsResolveUsername, .Body { tl: mock_tl { mut out => try blueblood.tl.ContactsResolveUsername.encode_result(found, mut out) } }),
+            step(2, blueblood.tl.CID_UpdatesGetState, .Body { tl: mock_tl { mut out => try blueblood.tl.UpdatesGetState.encode_result(state, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesGetDialogs, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetDialogs.encode_result(dialogs, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesSendMessage, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesSendMessage.encode_result(sent, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesEditMessage, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesEditMessage.encode_result(edited, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesReadHistory, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesReadHistory.encode_result(affected, mut out) } }),
+            step(2, blueblood.tl.CID_MessagesGetHistory, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesGetHistory.encode_result(history, mut out) } }),
+            step(2, blueblood.tl.CID_UploadSaveFilePart, .SavePart),
+            // A document names its DC, so the first request there meets a key with no account.
+            step(4, blueblood.tl.CID_UploadGetFile, .Error { code: 401, message: "AUTH_KEY_UNREGISTERED" }),
+            step(2, blueblood.tl.CID_AuthExportAuthorization, .Export),
+            step(4, blueblood.tl.CID_AuthImportAuthorization, .Import),
+            step(4, blueblood.tl.CID_UploadGetFile, .FilePart),
+            step(2, blueblood.tl.CID_MessagesDeleteMessages, .Body { tl: mock_tl { mut out => try blueblood.tl.MessagesDeleteMessages.encode_result(affected, mut out) } }),
+            step(2, blueblood.tl.CID_AuthLogOut, .Body { tl: mock_tl { mut out => try blueblood.tl.AuthLogOut.encode_result(bye, mut out) } }),
+        ]
+        scope {
+            let server = fork { mock_serve(cloud, listeners, script)? }
+            let account = ProbeLogin.Phone { number: "9996620001", code: "22222", password: "234567" }
+            let ran = try with_client(cfg) { c, notices => try exercise_account(mut c, notices, account) }
+            let (line, log) = settle(ran, move server)?
+            assert line == "user 4242: 1 dialogs, 2 messages, 5000 bytes downloaded, 0 updates"
+            assert log.uploaded == std.bytes.of_str("blueblood probe")
+            // The message it deletes is the one it sent.
+            let cur = TlCursor.new()
+            let gone = blueblood.tl.MessagesDeleteMessages.decode(mut cur, log_requests(log, blueblood.tl.CID_MessagesDeleteMessages)[0])?
+            assert gone.id == [41]
+        }
+    }
+}
+
+test "with_client saves after a failed body, reports a lost final save and always releases the lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibCrypto } {
+        let dir = std.test.TempDir.with_prefix("blueblood-e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listeners = std.sync.Channel.new<std.os.Fd>(3)
+        defer close_listeners(move listeners)
+        // Nobody accepts here, so the client never gets past connecting.
+        let cloud = mock_cloud(0, listeners)?
+        let key: [u8; 32] = [0x6b; 32]
+        let path = dir.join("session")?
+        let cfg = mock_client_config(cloud, 2, path)?
+
+        let alice = PeerHash { key: PeerKey { kind: .User, id: 10 }, access_hash: 1010, min: false }
+
+        let half = cfg.clone()
+        half.store_key = .None
+        assert (try with_client(half) { _c, _notices => 0u64 }) is .Err(.InvalidState { .. })
+        let nowhere = cfg.clone()
+        nowhere.dc_endpoints.clear()
+        assert (try with_client(nowhere) { _c, _notices => 0u64 }) is .Err(.InvalidState { .. })
+
+        // The refusals above gave the lock back, and a body that fails still has its peers saved.
+        let failed: Result<Result<(), ClientError>, ClientError> = try with_client(cfg) { c, _notices => try {
+            send_command_best_effort(c.tx, .SavePeers { items: [alice] })
+            fail ClientError.PasswordRequired
+        } }
+        assert failed == .Ok(.Err(.PasswordRequired))
+        {
+            let (store, saved) = OpenStore.open(path, key, trust_tag(cfg.test_mode, cfg.server_keys)?)?
+            defer OpenStore.close(move store)
+            defer SessionSnapshot.close(move saved)
+            assert saved.home_dc == 2 && saved.peers == [alice]
+        }
+
+        // An interrupted migration saved a home DC that nothing knows how to reach.
+        {
+            let (store, saved) = OpenStore.open(path, key, trust_tag(cfg.test_mode, cfg.server_keys)?)?
+            defer OpenStore.close(move store)
+            defer SessionSnapshot.close(move saved)
+            saved.home_dc = 4
+            store.save_snapshot(saved)?
+        }
+        assert (try with_client(cfg) { c, _notices => c.known_home_dc() }) == .Ok(2)
+        // With a key there, falling back would strand the account, so say so instead.
+        {
+            let (store, saved) = OpenStore.open(path, key, trust_tag(cfg.test_mode, cfg.server_keys)?)?
+            defer OpenStore.close(move store)
+            defer SessionSnapshot.close(move saved)
+            saved.home_dc = 4
+            let record = mock_record(4, 1)
+            record.endpoints.clear()
+            saved.dcs.push_linear(move record)
+            store.save_snapshot(saved)?
+        }
+        assert (try with_client(cfg) { _c, _notices => 0u64 }) is .Err(.InvalidState { .. })
+        std.sys.Fs.remove(path)?
+
+        // A second client can't share the session, and another key can't read or replace it.
+        let nested = try with_client(cfg) { _c, _notices => (try with_client(cfg) { _d, _more => 0u64 }) == .Err(.Store { error: .Locked }) }
+        assert nested == .Ok(true)
+        let stranger = cfg.clone()
+        stranger.store_key = .Some([1; 32])
+        assert (try with_client(stranger) { _c, _notices => 0u64 }) == .Err(.Store { error: .AuthenticationFailed })
+
+        // The body ran, but its state could not be written.
+        let gone = dir.join("gone")?
+        std.sys.Fs.make_dir_all(gone)?
+        cfg.store_path = .Some("$gone/session")
+        let lost = try with_client(cfg) { c, _notices =>
+            send_command_best_effort(c.tx, .SavePeers { items: [alice] })
+            let _: Option<()> = try std.sys.Fs.remove_tree(gone)
+        }
+        assert lost is .Err(.Io { .. })
+    }
+}

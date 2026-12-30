@@ -1,0 +1,935 @@
+namespace blueblood
+
+// ============================================================================
+// Pure Selective / Pruned TL-to-Blood Codegen (`tl_codegen.blood`)
+// Computes the minimal transitive closure of requested TL roots (methods,
+// constructors, or boxed types), detects recursive type cycles for automatic
+// `Box<T>` indirection, and emits clean Blood v0.0.28 structs/enums.
+// ============================================================================
+
+/// Which half of the codecs to emit. A type gets an encoder where it is sent and a decoder where
+/// it is received, so most of them need only one of the two on each side.
+@derive(Copy, std.Eq, std.Show)
+pub enum CodecSide {
+    /// Every type, with encoders for what requests hold and decoders for what results hold. A type
+    /// named as a root gets both.
+    Client,
+    /// The codecs the client half leaves out, and nothing else. Compile it beside that half.
+    Server,
+}
+
+@derive(std.Eq)
+pub struct CodegenConfig {
+    pub target_namespace: str
+    pub roots: Vec<str>
+    pub zero_copy_bytes: bool = false
+    pub side: CodecSide = .Client
+}
+
+@derive(std.Eq, std.Show)
+pub enum CodegenError {
+    UnknownRoot { name: str },
+    InvalidType { name: str },
+    NoFiniteEncoding { name: str },
+    DuplicateConstructorId { id: u32, first: str, second: str },
+}
+
+priv fn is_builtin_tl_type(ty: TlTypeRef) -> bool {
+    if !ty.ns.is_empty() || ty.generic_ref {
+        return false
+    }
+    let n = ty.name
+    n == "int" || n == "long" || n == "double" || n == "string" || n == "bytes"
+        || n == "int128" || n == "int256" || n == "Bool" || n == "True" || n == "true"
+        || n == "Object"
+}
+
+priv fn unwrap_leaf_type(ty: TlTypeRef) -> TlTypeRef {
+    if (ty.name == "Vector" || ty.name == "vector") && ty.ns.is_empty() {
+        if ty.generic_arg is .Some(inner) {
+            return unwrap_leaf_type(inner.view())
+        }
+    }
+    ty.clone()
+}
+
+priv fn enqueue_type_ref(
+    ty: TlTypeRef,
+    by_name: std.OrderedMap<str, u64>,
+    by_boxed: std.OrderedMap<str, Vec<u64>>,
+    mut visited: Set<u64>,
+    mut queue: Vec<u64>,
+) {
+    let leaf = unwrap_leaf_type(ty)
+    if is_builtin_tl_type(leaf) || leaf.generic_ref {
+        return
+    }
+    let full = leaf.full_name()
+    if leaf.bare && by_name.get_cloned(full) is .Some(idx) {
+        if visited.insert(idx) {
+            queue.push(idx)
+        }
+    } else if by_boxed.get_view(full) is .Some(indices) {
+        for idx in indices {
+            if visited.insert(idx) {
+                queue.push(idx)
+            }
+        }
+    }
+}
+
+priv struct SchemaIndex {
+    by_name: std.OrderedMap<str, u64>
+    /// Constructors of each boxed type.
+    by_boxed: std.OrderedMap<str, Vec<u64>>
+}
+
+priv fn index_schema(defs: [TlDef]) -> SchemaIndex {
+    let by_name = std.OrderedMap.new<str, u64>()
+    let by_boxed = std.OrderedMap.new<str, Vec<u64>>()
+    for i in 0..defs.len() {
+        by_name.insert(defs[i].name.full_name(), i)
+        if defs[i].category == TlCategory.Types {
+            let rfull = defs[i].result_type.full_name()
+            let cur = by_boxed.get_cloned(rfull) ?? []
+            cur.push(i)
+            by_boxed.insert(rfull, move cur)
+        }
+    }
+    SchemaIndex { by_name: move by_name, by_boxed: move by_boxed }
+}
+
+/// Follows field types from everything already queued.
+priv fn SchemaIndex.enqueue_params(x: SchemaIndex, d: TlDef, mut visited: Set<u64>, mut queue: Vec<u64>) {
+    for p in d.params {
+        match p.kind {
+            .Normal { ty } | .FlagOpt { ty, .. } => enqueue_type_ref(ty, x.by_name, x.by_boxed, mut visited, mut queue)
+            _ => ()
+        }
+    }
+}
+
+/// The definitions the client sends (`requests`) or receives.
+priv fn reach(defs: [TlDef], roots: [str], requests: bool) -> Set<u64> {
+    let x = index_schema(defs)
+    let named = roots.to_vec()
+    let visited = Set.new<u64>()
+    let queue: Vec<u64> = []
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if d.category == TlCategory.Functions {
+            if requests { x.enqueue_params(d, mut visited, mut queue) }
+            else { enqueue_type_ref(d.result_type, x.by_name, x.by_boxed, mut visited, mut queue) }
+        } else if (named.contains(d.name.full_name()) || named.contains(d.result_type.full_name())) && visited.insert(i) {
+            queue.push(i)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        x.enqueue_params(defs[queue[head]], mut visited, mut queue)
+        head += 1
+    }
+    visited
+}
+
+/// Computes the minimal deterministic transitive closure of `defs` reachable from `roots`.
+pub fn prune_schema(defs: [TlDef], roots: [str]) -> Vec<TlDef> fails { CodegenError } {
+    let x = index_schema(defs)
+    let visited = Set.new<u64>()
+    let queue: Vec<u64> = []
+    for root in roots {
+        if x.by_name.get_cloned(root) is .Some(idx) {
+            if visited.insert(idx) {
+                queue.push(idx)
+            }
+        } else if x.by_boxed.get_view(root) is .Some(indices) {
+            for idx in indices {
+                if visited.insert(idx) {
+                    queue.push(idx)
+                }
+            }
+        } else {
+            fail .UnknownRoot { name: root.clone() }
+        }
+    }
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let idx = queue[head]
+        head += 1
+        let d = defs[idx]
+        x.enqueue_params(d, mut visited, mut queue)
+        if d.category == TlCategory.Functions {
+            enqueue_type_ref(d.result_type, x.by_name, x.by_boxed, mut visited, mut queue)
+        }
+    }
+
+    // Preserve deterministic schema declaration order & verify no colliding IDs
+    let seen_ids = Map.new<u32, str>()
+    let pruned: Vec<TlDef> = Vec.with_capacity(visited.len())
+    for i in 0..defs.len() {
+        if visited.contains(i) {
+            let full = defs[i].name.full_name()
+            if seen_ids.lookup(defs[i].id) is .Some(prev) {
+                fail .DuplicateConstructorId { id: defs[i].id, first: prev, second: full }
+            }
+            seen_ids.insert(defs[i].id, full)
+            pruned.push(defs[i].clone())
+        }
+    }
+    pruned
+}
+
+priv fn escape_blood_ident(name: str) -> str {
+    if name == "type" || name == "default" || name == "loop" || name == "region"
+        || name == "self" || name == "from" || name == "in" || name == "ref"
+        || name == "where" || name == "match" || name == "test" || name == "recur"
+        || name == "fn" || name == "let" || name == "mut" || name == "move"
+        || name == "pub" || name == "priv" || name == "struct" || name == "enum"
+        || name == "if" || name == "else" || name == "while" || name == "for"
+        || name == "return" || name == "break" || name == "continue" || name == "true"
+        || name == "false" || name == "is" || name == "as" || name == "try"
+        || name == "namespace" || name == "const" || name == "trait" || name == "impl"
+        || name == "service" || name == "layer" || name == "provide" || name == "needs"
+        || name == "fails" || name == "requires" || name == "ensures" || name == "linear"
+        || name == "assert" || name == "view" || name == "scope" || name == "fork" || name == "extern"
+        || name == "catch" || name == "fail" || name == "defer" || name == "errdefer"
+    {
+        "r#$name"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn to_pascal_case(name: str) -> str {
+    let b: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    let cap_next = true
+    for c in b {
+        if c == '_' || c == '.' {
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(c)
+            cap_next = false
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn collect_direct_deps(
+    ty: TlTypeRef,
+    mut edges: Vec<str>,
+) {
+    // Vectors break layout cycles via heap indirection, so ignore `Vector<T>` edges
+    if (ty.name == "Vector" || ty.name == "vector") && ty.ns.is_empty() {
+        return
+    }
+    if is_builtin_tl_type(ty) || ty.generic_ref {
+        return
+    }
+    edges.push(ty.full_name())
+}
+
+/// Detects boxed TL types that participate in a non-Vector layout cycle (requires `Box<T>`).
+priv fn find_cyclic_types(pruned: [TlDef]) -> Set<str> {
+    let adj = std.OrderedMap.new<str, Vec<str>>()
+    for d in pruned {
+        if d.category != TlCategory.Types {
+            continue
+        }
+        let owner = d.result_type.full_name()
+        let cur = adj.get_cloned(owner) ?? []
+        for p in d.params {
+            match p.kind {
+                .Normal { ty } => collect_direct_deps(ty, mut cur)
+                .FlagOpt { ty, .. } => collect_direct_deps(ty, mut cur)
+                _ => ()
+            }
+        }
+        adj.insert(owner.clone(), move cur)
+        adj.insert(d.name.full_name(), [owner])
+    }
+
+    // Check reachability from each node back to itself (pruned graphs are small & fast)
+    let cyclic = Set.new<str>()
+    let keys = adj.keys()
+    for start in keys {
+        let seen = Set.new<str>()
+        let stack: Vec<str> = []
+        if adj.get_view(start) is .Some(nbrs) {
+            for nb in nbrs {
+                if seen.insert(nb.clone()) {
+                    stack.push(nb.clone())
+                }
+            }
+        }
+        let is_cyc = false
+        while !stack.is_empty() {
+            let cur = stack.pop() catch { NotFound => break }
+            if cur == start {
+                is_cyc = true
+                break
+            }
+            if adj.get_view(cur) is .Some(nbrs) {
+                for nb in nbrs {
+                    if seen.insert(nb.clone()) {
+                        stack.push(nb.clone())
+                    }
+                }
+            }
+        }
+        if is_cyc {
+            cyclic.insert(start.clone())
+        }
+    }
+    cyclic
+}
+
+// Names and wire sizes are keyed by the original qualified TL spellings.
+// A constructor and its boxed sum (e.g. message and Message) are distinct.
+priv struct Layout {
+    pub names: Map<str, str>
+    pub groups: std.OrderedMap<str, Vec<u64>>
+    pub cyclic: Set<str>
+    /// Types whose encoding runs to the end of the frame.
+    pub raw_tails: Set<str>
+    pub copies: Map<str, CopyLayout>
+    pub sizes: Map<str, u64>
+    pub spans: bool
+}
+
+priv fn unique_name(name: str, mut used: Set<str>) -> str {
+    let candidate = to_pascal_case(name)
+    while !used.insert(candidate.clone()) {
+        candidate.push("Data")
+    }
+    candidate
+}
+
+priv fn is_vector(ty: TlTypeRef) -> bool {
+    ty.ns.is_empty() && (ty.name == "Vector" || ty.name == "vector")
+}
+
+priv fn is_raw(ty: TlTypeRef) -> bool {
+    ty.generic_ref || (ty.ns.is_empty() && ty.name == "Object")
+}
+
+priv fn builtin_size(ty: TlTypeRef) -> u64 {
+    if is_vector(ty) { return if ty.bare { 4 } else { 8 } }
+    if is_raw(ty) { return 4 }
+    if ty.name == "long" || ty.name == "double" { return 8 }
+    if ty.name == "int128" { return 16 }
+    if ty.name == "int256" { return 32 }
+    if ty.bare && (ty.name == "true" || ty.name == "True") { return 0 }
+    4
+}
+
+/// A raw object has no length of its own, so any type holding one, however deeply, swallows
+/// whatever follows it.
+priv fn find_raw_tails(defs: [TlDef]) -> Set<str> {
+    let tails = Set.new<str>()
+    let changed = true
+    while changed {
+        changed = false
+        for d in defs {
+            if d.category != TlCategory.Types { continue }
+            for p in d.params {
+                let raw = match p.kind {
+                    .Normal { ty } | .FlagOpt { ty, .. } => is_raw(ty) || tails.contains(ty.full_name())
+                    _ => false
+                }
+                if raw {
+                    if tails.insert(d.name.full_name()) { changed = true }
+                    if tails.insert(d.result_type.full_name()) { changed = true }
+                }
+            }
+        }
+    }
+    tails
+}
+
+priv fn check_ref(ty: TlTypeRef, layout: Layout, terminal: bool) fails { CodegenError } {
+    if is_vector(ty) {
+        let .Some(inner) = ty.generic_arg else { fail .InvalidType { name: ty.full_name() } }
+        check_ref(inner.view(), layout, false)?
+        return
+    }
+    let key = ty.full_name()
+    if ty.generic_arg.is_some() || (!terminal && (is_raw(ty) || layout.raw_tails.contains(key))) {
+        fail .InvalidType { name: key }
+    }
+    if !is_builtin_tl_type(ty) && !ty.generic_ref {
+        if !layout.names.contains(key) {
+            fail .InvalidType { name: key }
+        }
+        // %T has no tag to distinguish multiple constructors.
+        if ty.bare && layout.groups.get_view(key) is .Some(ids) && ids.len() != 1 {
+            fail .InvalidType { name: key }
+        }
+    }
+}
+
+priv fn minimum_size(d: TlDef, sizes: Map<str, u64>) -> u64 {
+    let total: u64 = 4
+    for p in d.params {
+        let width: u64 = match p.kind {
+            .Flags => 4
+            .Normal { ty } => {
+                if is_builtin_tl_type(ty) || ty.generic_ref || is_vector(ty) {
+                    builtin_size(ty)
+                } else {
+                    let .Some(n) = sizes.lookup(ty.full_name()) else { return std.u64.MAX }
+                    if ty.bare { n - 4 } else { n }
+                }
+            }
+            _ => 0
+        }
+        if width >= std.u64.MAX - total { return std.u64.MAX }
+        total += width
+    }
+    total
+}
+
+// Blood recommends Copy for small value types only (up to 64 bytes).
+// Track native padding separately from TL's packed minimum wire width.
+@derive(Copy)
+priv struct CopyLayout {
+    pub size: u64
+    pub alignment: u64
+}
+
+priv fn padded(n: u64, alignment: u64) -> u64 {
+    ((n + alignment - 1) / alignment) * alignment
+}
+
+priv fn copy_field(ty: TlTypeRef, l: Layout) -> Option<CopyLayout> {
+    if is_raw(ty) || is_vector(ty) { return .None }
+    if !is_builtin_tl_type(ty) {
+        if l.cyclic.contains(ty.full_name()) { return .None }
+        return l.copies.lookup(l.name(ty.full_name()))
+    }
+    if ty.name == "string" || (ty.name == "bytes" && !l.spans) { return .None }
+    if ty.name == "bytes" { return .Some(CopyLayout { size: 16, alignment: 8 }) }
+    if ty.name == "Bool" || ty.name == "True" || ty.name == "true" {
+        return .Some(CopyLayout { size: 1, alignment: 1 })
+    }
+    let n = builtin_size(ty)
+    .Some(CopyLayout { size: n, alignment: if n > 8 { 1 } else { n } })
+}
+
+priv fn copy_struct(d: TlDef, l: Layout) -> Option<CopyLayout> {
+    let size: u64 = 0
+    let alignment: u64 = 1
+    for p in d.params {
+        let field = match p.kind {
+            .Normal { ty } | .FlagOpt { ty, .. } => {
+                let .Some(shape) = copy_field(ty, l) else { return .None }
+                shape
+            }
+            .FlagBool { .. } => CopyLayout { size: 1, alignment: 1 }
+            _ => continue
+        }
+        alignment = std.num.max(alignment, field.alignment)
+        size = padded(size, field.alignment) + field.size
+        if p.kind is .FlagOpt { .. } { size += field.alignment }
+    }
+    size = padded(size, alignment)
+    if size > 64 { .None } else { .Some(CopyLayout { size, alignment }) }
+}
+
+priv fn plan_layout(defs: [TlDef], spans: bool) -> Layout fails { CodegenError } {
+    let layout = Layout {
+        names: Map.new(), groups: std.OrderedMap.new(), sizes: Map.new(),
+        cyclic: find_cyclic_types(defs), raw_tails: find_raw_tails(defs), copies: Map.new(), spans: spans,
+    }
+    for i in 0..defs.len() {
+        if defs[i].category == TlCategory.Types {
+            let key = defs[i].result_type.full_name()
+            let ids = layout.groups.get_cloned(key) ?? []
+            ids.push(i)
+            layout.groups.insert(key, move ids)
+        }
+    }
+    let used = Set.new<str>()
+    for reserved in ["Vec", "Box", "Option", "Map", "Set", "Result"] {
+        let _ = used.insert(reserved.clone())
+    }
+    let keys = layout.groups.keys()
+    for key in keys {
+        layout.names.insert(key.clone(), unique_name(key, mut used))
+    }
+    for d in defs {
+        let key = d.name.full_name()
+        let result = d.result_type.full_name()
+        if d.category == TlCategory.Types && layout.groups.get_view(result) is .Some(ids) && ids.len() == 1 {
+            let name = layout.names.lookup(result) ?? ""
+            layout.names.insert(key, name)
+        } else {
+            layout.names.insert(key.clone(), unique_name(key, mut used))
+        }
+    }
+
+    for d in defs {
+        if d.category == TlCategory.Functions {
+            check_ref(d.result_type, layout, true)?
+        }
+        for i in 0..d.params.len() {
+            match d.params[i].kind {
+                .Normal { ty } => check_ref(ty, layout, i + 1 == d.params.len())?
+                .FlagOpt { ty, .. } => check_ref(ty, layout, i + 1 == d.params.len())?
+                _ => ()
+            }
+        }
+    }
+
+    // Relax from infinity. A base case may give a sum a finite bound before
+    // all its variants are known, and a later, smaller variant can reduce it.
+    let changed = true
+    while changed {
+        changed = false
+        for d in defs {
+            let name = layout.name(d.name.full_name())
+            if !layout.copies.contains(name) && copy_struct(d, layout) is .Some(shape) {
+                layout.copies.insert(name, shape)
+                changed = true
+            }
+            let size = minimum_size(d, layout.sizes)
+            let key = d.name.full_name()
+            if size < (layout.sizes.lookup(key) ?? std.u64.MAX) {
+                layout.sizes.insert(key, size)
+                changed = true
+                if d.category == TlCategory.Types {
+                    let result = d.result_type.full_name()
+                    if size < (layout.sizes.lookup(result) ?? std.u64.MAX) {
+                        layout.sizes.insert(result, size)
+                    }
+                }
+            }
+        }
+        for key in keys {
+            let name = layout.name(key)
+            if layout.copies.contains(name) { continue }
+            if layout.groups.get_view(key) is .Some(ids) && ids.len() > 1 {
+                let size: u64 = 0
+                let alignment: u64 = 1
+                let copy = for idx in ids {
+                    let .Some(shape) = layout.copies.lookup(layout.name(defs[idx].name.full_name())) else {
+                        break false
+                    }
+                    alignment = std.num.max(alignment, shape.alignment)
+                    size = std.num.max(size, shape.size)
+                } else { true }
+                size = padded(size, alignment) + alignment
+                if copy && size <= 64 {
+                    layout.copies.insert(name, CopyLayout { size, alignment })
+                    changed = true
+                }
+            }
+        }
+    }
+    for d in defs {
+        if !layout.sizes.contains(d.name.full_name()) {
+            fail .NoFiniteEncoding { name: d.name.full_name() }
+        }
+    }
+    layout
+}
+
+priv fn Layout.name(l: Layout, key: str) -> str {
+    l.names.lookup(key) ?? to_pascal_case(key)
+}
+
+priv fn blood_type(ty: TlTypeRef, l: Layout) -> str {
+    if is_raw(ty) { return "Vec<u8>" }
+    if ty.ns.is_empty() {
+        if ty.name == "int" { return "i32" }
+        if ty.name == "long" { return "i64" }
+        if ty.name == "double" { return "f64" }
+        if ty.name == "string" { return "str" }
+        if ty.name == "bytes" { return if l.spans { "blueblood.WireSpan" } else { "Vec<u8>" } }
+        if ty.name == "int128" { return "[u8; 16]" }
+        if ty.name == "int256" { return "[u8; 32]" }
+        if ty.name == "Bool" || ty.name == "True" || ty.name == "true" { return "bool" }
+        if is_vector(ty) && ty.generic_arg is .Some(inner) {
+            return "Vec<${blood_type(inner.view(), l)}>"
+        }
+    }
+    let full = ty.full_name()
+    let name = l.name(full)
+    if l.cyclic.contains(full) { "Box<$name>" } else { name }
+}
+
+priv fn min_expr(ty: TlTypeRef, l: Layout) -> str {
+    if is_vector(ty) || is_builtin_tl_type(ty) || ty.generic_ref {
+        return "${builtin_size(ty)}"
+    }
+    let name = l.name(ty.full_name())
+    if ty.bare { "$name.MIN_WIRE_BYTES - 4" } else { "$name.MIN_WIRE_BYTES" }
+}
+
+priv fn read_expr(ty: TlTypeRef, l: Layout, indent: str) -> str {
+    if is_raw(ty) { return "c.read_raw_object(buf)?" }
+    if is_vector(ty) && ty.generic_arg is .Some(inner) {
+        let item = inner.view()
+        let min = min_expr(item, l)
+        let t = blood_type(item, l)
+        let read = read_expr(item, l, "$indent        ")
+        return "{\n$indent    let (count, capacity) = c.begin_vec(buf, ${!ty.bare}, $min)?\n$indent    let items = Vec.with_capacity<$t>(capacity)\n$indent    for _ in 0..count {\n$indent        items.push($read)\n$indent    }\n$indent    items\n$indent}"
+    }
+    if is_builtin_tl_type(ty) {
+        if ty.name == "true" || ty.name == "True" { return "c.read_true(buf, ${!ty.bare})?" }
+        let method = if ty.name == "Bool" { "bool" }
+            else if ty.name == "bytes" && l.spans { "bytes_span" }
+            else if ty.name == "bytes" || ty.name == "int128" || ty.name == "int256" { ty.name.clone() }
+            else { blood_type(ty, l) }
+        return "c.read_${method}(buf)?"
+    }
+    let full = ty.full_name()
+    let method = if ty.bare { "decode_bare" } else { "decode" }
+    let expr = "${l.name(full)}.$method(mut c, buf)?"
+    if l.cyclic.contains(full) { "Box.new($expr)" } else { expr }
+}
+
+priv fn source_arg(l: Layout) -> str {
+    if l.spans { ", src" } else { "" }
+}
+
+priv fn write_stmt(ty: TlTypeRef, l: Layout, value: str, indent: str) -> str {
+    if is_raw(ty) { return "blueblood.write_raw_object(mut out, $value)?" }
+    if is_vector(ty) && ty.generic_arg is .Some(inner) {
+        let stmt = write_stmt(inner.view(), l, "item", "$indent    ")
+        return "blueblood.write_vec_header(mut out, ${!ty.bare}, $value.len())?\n${indent}for item in $value {\n$indent    $stmt\n$indent}"
+    }
+    if is_builtin_tl_type(ty) {
+        if ty.name == "int" { return "out.push_u32_le($value.to_u32())" }
+        if ty.name == "long" { return "out.push_u64_le($value.to_u64())" }
+        if ty.name == "double" { return "out.push_u64_le($value.to_bits())" }
+        if ty.name == "string" { return "blueblood.write_tl_str(mut out, $value)?" }
+        if ty.name == "bytes" {
+            let data = if l.spans { "$value.bytes(src)?" } else { value.clone() }
+            return "blueblood.write_tl_bytes(mut out, $data)?"
+        }
+        if ty.name == "Bool" { return "blueblood.write_tl_bool(mut out, $value)" }
+        if ty.name == "true" || ty.name == "True" {
+            if ty.bare { return "blueblood.require_tl_true($value)?" }
+            return "blueblood.write_tl_true(mut out, $value)?"
+        }
+        return "out.push_bytes($value)"
+    }
+    let full = ty.full_name()
+    let method = if ty.bare { "encode_bare" } else { "encode" }
+    let arg = if l.cyclic.contains(full) { "$value.view()" } else { value.clone() }
+    "${l.name(full)}.$method($arg, mut out${source_arg(l)})?"
+}
+
+priv fn emit_flags(mut out: str, d: TlDef, word: str) {
+    let seen = Map.new<u8, str>()
+    out.push("    let bits_$word: u32 = 0\n")
+    for p in d.params {
+        let field = escape_blood_ident(p.name)
+        let (owner, bit, present) = match p.kind {
+            .FlagBool { flag_field, bit } => (flag_field.clone(), bit, "v.$field")
+            .FlagOpt { flag_field, bit, .. } => (flag_field.clone(), bit, "v.$field.is_some()")
+            _ => continue
+        }
+        if word != owner { continue }
+        if seen.lookup(bit) is .Some(first) {
+            out.push("    if $first != $present { fail .InconsistentFlags { bit: $bit } }\n")
+        } else {
+            out.push("    if $present { bits_$word |= 1u32 << $bit }\n")
+            seen.insert(bit, present)
+        }
+    }
+    out.push("    out.push_u32_le(bits_$word)\n")
+}
+
+priv fn encode_params(name: str, l: Layout) -> str {
+    let src = if l.spans { ", src: [u8]" } else { "" }
+    "(v: $name, mut out: std.bytes.Bytes$src) fails { blueblood.TlError }"
+}
+
+priv fn decode_params(name: str) -> str {
+    "(mut c: blueblood.TlCursor, buf: [u8]) -> $name fails { blueblood.TlError }"
+}
+
+priv fn read_payload(d: TlDef, name: str) -> str {
+    if d.params.is_empty() { "$name {}" } else { "read_$name(mut c, buf)?" }
+}
+
+priv fn emit_struct(mut out: str, d: TlDef, l: Layout) {
+    let key = d.name.full_name()
+    let name = l.name(key)
+    let size = l.sizes.lookup(key) ?? 0
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(d.id.to_u64(), 8, std.enc.Case.Lower)
+    out.push("pub const CID_$name: u32 = 0x${hex.into_str_lossy()}u32\n")
+    out.push("pub const $name.MIN_WIRE_BYTES: u64 = $size\n")
+    if l.copies.contains(name) { out.push("@derive(Copy)\n") }
+    out.push("pub struct $name {\n")
+    for p in d.params {
+        let t = match p.kind {
+            .Normal { ty } => blood_type(ty, l)
+            .FlagBool { .. } => "bool"
+            .FlagOpt { ty, .. } => "Option<${blood_type(ty, l)}>"
+            _ => continue
+        }
+        out.push("    pub ${escape_blood_ident(p.name)}: $t\n")
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_encode(mut out: str, d: TlDef, l: Layout) {
+    let name = l.name(d.name.full_name())
+    let enc = encode_params(name, l)
+    out.push("pub fn $name.encode$enc {\n    out.push_u32_le(CID_$name)\n    $name.encode_bare(v, mut out${source_arg(l)})?\n}\n\n")
+    out.push("pub fn $name.encode_bare$enc {\n    let start = out.len()\n")
+    for p in d.params {
+        let field = escape_blood_ident(p.name)
+        match p.kind {
+            .Flags => emit_flags(mut out, d, p.name)
+            .Normal { ty } => {
+                let stmt = write_stmt(ty, l, "v.$field", "    ")
+                out.push("    $stmt\n")
+            }
+            .FlagOpt { ty, .. } => {
+                let stmt = write_stmt(ty, l, "value", "        ")
+                out.push("    if v.$field is .Some(value) {\n        $stmt\n    }\n")
+            }
+            _ => ()
+        }
+    }
+    out.push("    blueblood.check_tl_body(out.len() - start, $name.MIN_WIRE_BYTES - 4)?\n}\n\n")
+}
+
+priv fn emit_decode(mut out: str, d: TlDef, l: Layout) {
+    let name = l.name(d.name.full_name())
+    let dec = decode_params(name)
+    out.push("pub fn $name.decode$dec {\n    c.expect_constructor(buf, CID_$name)?\n    $name.decode_bare(mut c, buf)?\n}\n\n")
+    out.push("pub fn $name.decode_bare$dec {\n    c.enter_nested()?\n    errdefer c.leave_nested()\n")
+    let payload = read_payload(d, name)
+    out.push("    let value = $payload\n    c.leave_nested()\n    value\n}\n\n")
+    if d.params.is_empty() { return }
+    // A sum consumes the tag and enters the depth guard itself. Its payload
+    // reader must not charge a second level for the same wire object.
+    out.push("priv fn read_$name$dec {\n")
+    let fields: Vec<str> = []
+    for p in d.params {
+        let field = escape_blood_ident(p.name)
+        let expr = match p.kind {
+            .TypeParam => continue
+            .Flags => {
+                out.push("    let _bits_${p.name} = c.read_u32(buf)?\n")
+                continue
+            }
+            .FlagBool { flag_field, bit } => "(_bits_$flag_field & (1u32 << $bit)) != 0"
+            .Normal { ty } => read_expr(ty, l, "    ")
+            .FlagOpt { flag_field, bit, ty } => {
+                let read = read_expr(ty, l, "        ")
+                "if (_bits_$flag_field & (1u32 << $bit)) != 0 {\n        .Some($read)\n    } else { .None }"
+            }
+        }
+        let annotation = if p.kind is .FlagOpt { ty, .. } { ": Option<${blood_type(ty, l)}>" } else { "" }
+        out.push("    let f_${p.name}$annotation = $expr\n")
+        fields.push("$field: f_${p.name}")
+    }
+    if fields.is_empty() {
+        out.push("    $name {}\n}\n\n")
+    } else {
+        let init = std.text.join(fields, ",\n        ")
+        out.push("    $name {\n        $init,\n    }\n}\n\n")
+    }
+}
+
+// RPC results are bare TL expressions, without the request method ID.
+priv fn emit_result_encoder(mut out: str, d: TlDef, l: Layout) {
+    let name = l.name(d.name.full_name())
+    let write = write_stmt(d.result_type, l, "v", "    ")
+    out.push("pub fn $name.encode_result${encode_params(blood_type(d.result_type, l), l)} {\n")
+    out.push("    let start = out.len()\n    $write\n")
+    out.push("    blueblood.check_tl_body(out.len() - start, ${min_expr(d.result_type, l)})?\n}\n\n")
+}
+
+priv fn emit_result_decoder(mut out: str, d: TlDef, l: Layout) {
+    let name = l.name(d.name.full_name())
+    let read = read_expr(d.result_type, l, "    ")
+    out.push("pub fn $name.decode_result${decode_params(blood_type(d.result_type, l))} {\n    $read\n}\n\n")
+}
+
+priv fn emit_enum(mut out: str, key: str, ids: [u64], defs: [TlDef], l: Layout) {
+    let name = l.name(key)
+    let size = l.sizes.lookup(key) ?? 0
+    out.push("pub const $name.MIN_WIRE_BYTES: u64 = $size\n")
+    if l.copies.contains(name) { out.push("@derive(Copy)\n") }
+    out.push("pub enum $name {\n")
+    for i in ids {
+        let variant = l.name(defs[i].name.full_name())
+        out.push("    $variant($variant),\n")
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_enum_encode(mut out: str, key: str, ids: [u64], defs: [TlDef], l: Layout) {
+    let name = l.name(key)
+    out.push("pub fn $name.encode${encode_params(name, l)} {\n    match v {\n")
+    for i in ids {
+        let variant = l.name(defs[i].name.full_name())
+        out.push("        .$variant(value) => $variant.encode(value, mut out${source_arg(l)})?\n")
+    }
+    out.push("    }\n}\n\n")
+}
+
+priv fn emit_enum_decode(mut out: str, key: str, ids: [u64], defs: [TlDef], l: Layout) {
+    let name = l.name(key)
+    out.push("pub fn $name.decode${decode_params(name)} {\n    c.enter_nested()?\n    errdefer c.leave_nested()\n")
+    out.push("    let id = c.read_u32(buf)?\n    let value: $name = match id {\n")
+    for i in ids {
+        let variant = l.name(defs[i].name.full_name())
+        let payload = read_payload(defs[i], variant)
+        out.push("        ${defs[i].id} => .$variant($payload)\n")
+    }
+    out.push("        _ => fail .UnexpectedConstructor { id: id }\n    }\n    c.leave_nested()\n    value\n}\n\n")
+}
+
+/// Emit the selected wire closure. Span mode takes the source packet as the
+/// final encode argument so borrowed byte ranges can be written losslessly.
+pub fn generate_blood_module(defs: [TlDef], cfg: CodegenConfig) -> str fails { CodegenError } {
+    let pruned = prune_schema(defs, cfg.roots)?
+    let layout = plan_layout(pruned, cfg.zero_copy_bytes)?
+    let roots = std.text.join(cfg.roots, " ")
+    let half = if cfg.side == .Server { "server" } else { "client" }
+    let out = "namespace ${cfg.target_namespace}\n\n// Generated by blueblood gen (${pruned.len()} definitions, $half half). Roots: $roots\n\n"
+    let client = cfg.side == .Client
+    let sent = reach(pruned, cfg.roots, true)
+    let received = reach(pruned, cfg.roots, false)
+    for i in 0..pruned.len() {
+        let d = pruned[i]
+        if client { emit_struct(mut out, d, layout) }
+        let method = d.category == TlCategory.Functions
+        if (method || sent.contains(i)) == client { emit_encode(mut out, d, layout) }
+        if (!method && received.contains(i)) == client { emit_decode(mut out, d, layout) }
+        if method && client { emit_result_decoder(mut out, d, layout) }
+        if method && !client { emit_result_encoder(mut out, d, layout) }
+    }
+    for key in layout.groups.keys() {
+        if layout.groups.get_view(key) is .Some(ids) && ids.len() > 1 {
+            if client { emit_enum(mut out, key, ids.view_of(), pruned, layout) }
+            // A boxed reference reaches every constructor at once.
+            if ids.all({ i => sent.contains(i) }) == client { emit_enum_encode(mut out, key, ids.view_of(), pruned, layout) }
+            if ids.all({ i => received.contains(i) }) == client { emit_enum_decode(mut out, key, ids.view_of(), pruned, layout) }
+        }
+    }
+    out[0..out.len() - 1].clone()
+}
+
+// ============================================================================
+// Selective Codegen Tests
+// ============================================================================
+
+test "selective codegen prunes schema, auto-boxes recursive cycles, and escapes Blood keywords" {
+    let schema = """
+---types---
+inputUserSelf#f7c1b13f = InputUser;
+inputPeerSelf#7da07ec9 = InputPeer;
+inputPeerUserFromMessage#bc160920 peer:InputPeer msg_id:int user_id:long = InputPeer;
+photoSize#75c78e60 type:string w:int h:int size:int = PhotoSize;
+unusedPayments#11111111 default:int loop:int = UnusedPayments;
+---functions---
+users.getUsers#d91a548 id:Vector<InputUser> = Vector<PhotoSize>;
+"""
+    let defs = parse_tl_schema(schema)?
+    let cfg = CodegenConfig {
+        target_namespace: "generated.tl",
+        roots: ["users.getUsers", "InputPeer"],
+    }
+    let pruned = prune_schema(defs, cfg.roots)?
+    // `unusedPayments` must be pruned out
+    assert pruned.len() == 5
+    for d in pruned {
+        assert d.name.name != "unusedPayments"
+    }
+
+    let code = generate_blood_module(defs, cfg)?
+    assert code.contains("pub const CID_UsersGetUsers: u32 = 0x0d91a548u32")
+    assert code.contains("pub peer: Box<InputPeer>")
+    assert code.contains("pub r#type: str")
+    assert code.contains("pub enum InputPeer")
+    assert !code.contains("UnusedPayments")
+    // Each half encodes what it sends and decodes what it receives. A type named as a root goes
+    // both ways, and only the client half declares types.
+    assert code.contains("fn PhotoSize.decode(") && !code.contains("fn PhotoSize.encode(")
+    assert code.contains("fn InputPeer.encode(") && code.contains("fn InputPeer.decode(")
+    assert code.contains("fn UsersGetUsers.encode(") && code.contains("fn UsersGetUsers.decode_result(")
+    assert !code.contains("fn UsersGetUsers.decode(") && !code.contains("encode_result")
+    cfg.side = .Server
+    let server = generate_blood_module(defs, cfg)?
+    assert server.contains("fn UsersGetUsers.decode(") && server.contains("fn UsersGetUsers.encode_result(")
+    assert server.contains("fn PhotoSize.encode(") && !server.contains("fn PhotoSize.decode(")
+    assert !server.contains("InputPeer.encode(v") && !server.contains("fn UsersGetUsers.encode(") && !server.contains("pub struct") && !server.contains("pub const")
+}
+
+test "selective codegen resolves names, bare elements, and terminal generic queries" {
+    let schema = """
+peerSettings#1 type:int = PeerSettings;
+messages.peerSettings#2 settings:PeerSettings = messages.PeerSettings;
+messagesPeerSettings#3 settings:messages.PeerSettings = MessagesPeerSettings;
+salt#4 from:int to:int value:long = Salt;
+batch#5 a:vector<salt> b:Vector<%Salt> c:Vector<Vector<int>> = Batch;
+---functions---
+invokeWithLayer#da9b0d0d {X:Type} layer:int query:!X = X;
+"""
+    let code = generate_blood_module(parse_tl_schema(schema)?, CodegenConfig {
+        target_namespace: "example",
+        roots: ["MessagesPeerSettings", "Batch", "invokeWithLayer"],
+    })?
+    assert code.contains("pub settings: PeerSettings")
+    assert code.contains("pub struct MessagesPeerSettingsData")
+    assert code.contains("pub const MessagesPeerSettingsData.MIN_WIRE_BYTES: u64 = 16")
+    assert code.contains("c.begin_vec(buf, false, Salt.MIN_WIRE_BYTES - 4)?")
+    assert code.contains("c.begin_vec(buf, true, Salt.MIN_WIRE_BYTES - 4)?")
+    assert code.contains("c.begin_vec(buf, true, 8)?")
+    assert code.contains("Salt.encode_bare(item, mut out)?")
+    assert code.contains("Salt.decode_bare(mut c, buf)?")
+    assert code.contains("blueblood.write_raw_object(mut out, v.query)?")
+    assert code.contains("c.read_raw_object(buf)?")
+    assert code.contains("pub r#layer: i32")
+}
+
+test "selective codegen rejects ambiguous bare sums and nonterminating required cycles" {
+    let defs = parse_tl_schema("""
+left#1 = Either;
+right#2 = Either;
+ambiguous#3 x:%Either = Ambiguous;
+endless#4 x:Endless = Endless;
+---functions---
+misplaced#5 {X:Type} query:!X id:int = X;
+""")?
+    let cfg = CodegenConfig { target_namespace: "example", roots: ["Ambiguous"] }
+    assert (try generate_blood_module(defs, cfg)) is .Err(.InvalidType { .. })
+    cfg.roots = ["Endless"]
+    assert (try generate_blood_module(defs, cfg)) is .Err(.NoFiniteEncoding { .. })
+    cfg.roots = ["misplaced"]
+    assert (try generate_blood_module(defs, cfg)) is .Err(.InvalidType { .. })
+    assert (try parse_tl_schema("oops query:!X = X;")) is .Err(.Syntax { .. })
+}
+
+test "selective codegen rejects raw objects nested in a non-terminal field or vector" {
+    let defs = parse_tl_schema("""
+blob#1 data:Object = Blob;
+record#2 body:Blob tail:int = Record;
+wrap#3 blob:Blob = Wrap;
+outer#4 wrap:Wrap tail:int = Outer;
+list#5 items:Vector<Wrap> = List;
+bare#6 body:%Blob tail:int = Bare;
+ok#7 id:int wrap:Wrap = Ok;
+""")?
+    let cfg = CodegenConfig { target_namespace: "example", roots: [] }
+    for root in ["Record", "Outer", "List", "Bare"] {
+        cfg.roots = [root.clone()]
+        assert (try generate_blood_module(defs, cfg)) is .Err(.InvalidType { .. })
+    }
+    cfg.roots = ["Ok"]
+    assert generate_blood_module(defs, cfg)?.contains("pub wrap: Wrap")
+}

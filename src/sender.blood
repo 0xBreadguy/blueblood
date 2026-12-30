@@ -1,0 +1,362 @@
+namespace blueblood
+
+// Only the pool moves a socket between phases. No transition below waits for I/O.
+priv linear enum Phase {
+    Down { mtp: Option<EncryptedMtp>, retry_at_ns: u64, attempt: u32 },
+    Dialing { fd: std.os.Fd, mtp: Option<EncryptedMtp>, deadline_ns: u64 },
+    ResPq { conn: Connection, hs: AwaitResPq },
+    DhParams { conn: Connection, hs: AwaitDhParams },
+    DhGen { conn: Connection, hs: AwaitDhGen },
+    Ready { conn: Connection, mtp: EncryptedMtp, init_acked: bool, init_req_id: Option<u64> },
+}
+
+priv linear struct Pending {
+    job: Job
+    wire: Option<u64> = .None
+    // Until the pool frames this batch, even a packed request is definitely unsent.
+    packet_index: Option<u64> = .None
+    write_start: u64 = std.u64.MAX
+    not_before_ns: u64 = 0
+    deadline_ns: u64
+    retries: u32 = 0
+}
+
+/// The driver tells the sender whether it can queue another batch of RPCs.
+@derive(Copy, std.Eq)
+pub enum SendWindow { Initializing, Blocked, Open }
+
+/// The logical queue survives socket replacement. The wire IDs do not.
+pub linear struct Sender {
+    dc_id: i32
+    policy: RetryPolicy
+    jobs: Vec<Pending>
+    init_body: Vec<u8>
+    init_after: u64 = 0
+    ping_at: u64 = 0
+    ping: Option<u64> = .None
+    ack_at: Option<u64> = .None
+    notices: Vec<UpdateNotice>
+    endpoints: Vec<DcEndpoint>
+    lagged: bool = false
+    saturated: bool = false
+}
+
+priv fn init_query(cfg: ClientConfig) -> Vec<u8> fails { TlError } {
+    let query = std.bytes.Bytes.new()
+    blueblood.tl.HelpGetConfig.encode(blueblood.tl.HelpGetConfig {}, mut query)?
+    let init = std.bytes.Bytes.new()
+    blueblood.tl.InitConnection.encode(blueblood.tl.InitConnection {
+        api_id: cfg.api_id, device_model: cfg.device_model.clone(),
+        system_version: cfg.system_version.clone(), app_version: cfg.app_version.clone(),
+        system_lang_code: cfg.system_lang_code.clone(), lang_pack: cfg.lang_pack.clone(),
+        lang_code: cfg.lang_code.clone(), proxy: .None, params: .None, query: query.into_vec(),
+    }, mut init)?
+    let body = std.bytes.Bytes.new()
+    blueblood.tl.InvokeWithLayer.encode(blueblood.tl.InvokeWithLayer {
+        r#layer: TL_LAYER, query: init.into_vec(),
+    }, mut body)?
+    body.into_vec()
+}
+
+pub fn Sender.new(dc_id: i32, policy: RetryPolicy, init_body: [u8]) -> Sender {
+    Sender { dc_id: dc_id, policy: policy, jobs: Vec.new_linear<Pending>(),
+        init_body: init_body.to_vec(), notices: [], endpoints: [] }
+}
+
+pub fn Sender.enqueue(mut s: Sender, move job: Job) {
+    s.enqueue_at(move job, std.sync.wait_clock_ns())
+}
+
+pub fn Sender.enqueue_at(mut s: Sender, move job: Job, now_ns: u64) {
+    // Nothing goes out before a delayed initialization, so that wait doesn't count.
+    let start = std.num.max(now_ns, s.init_after)
+    s.jobs.push_linear(Pending { job: move job, deadline_ns: start.saturating_add(s.policy.rpc_timeout_ns) })
+}
+
+/// Remove expired work even during backoff or initialization. Only a ready
+/// session can have live wire IDs to forget.
+priv fn expire_jobs(mut s: Sender, now_ns: u64) -> Vec<u64> {
+    let expired: Vec<u64> = []
+    let i = s.jobs.len()
+    while i > 0 {
+        i -= 1
+        if now_ns < s.jobs[i].deadline_ns { continue }
+        if s.jobs.try_remove(i) is .Some(p) {
+            let Pending { job, wire, .. } = move p
+            if wire is .Some(id) {
+                expired.push(id)
+                s.saturated = false
+            }
+            Job.cancel_with(move job, .Timeout)
+        }
+    }
+    expired
+}
+
+priv fn rpc_deadline(s: Sender) -> u64 {
+    let deadline = std.u64.MAX
+    for p in s.jobs { deadline = std.num.min(deadline, p.deadline_ns) }
+    deadline
+}
+
+pub fn Sender.cancel_all(mut s: Sender, err: InvokeError) {
+    let jobs = std.mem.replace(mut s.jobs, Vec.new_linear<Pending>())
+    jobs.drain_with { move p =>
+        let Pending { job, .. } = move p
+        Job.cancel_with(move job, err.clone())
+    }
+}
+
+pub fn Sender.close(move s: Sender) {
+    let Sender { jobs, .. } = move s
+    jobs.drain_with { move p =>
+        let Pending { job, .. } = move p
+        Job.cancel_with(move job, .Closed)
+    }
+}
+
+priv fn Sender.resolve(mut s: Sender, id: u64, move result: Result<Vec<u8>, InvokeError>) {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].wire != .Some(id) { continue }
+        let .Some(p) = s.jobs.try_remove(i) else { return }
+        let Pending { job, .. } = move p
+        match move result {
+            .Err(e) => Job.cancel_with(move job, move e)
+            .Ok(bytes) => {
+                let Job { reply, .. } = move job
+                let _ = reply.try_send(.Ok(move bytes))
+                std.sync.Sink.release(move reply)
+            }
+        }
+        return
+    }
+}
+
+/// An accepted flood wait doesn't use up the request's own time to answer.
+priv fn Sender.extend_deadline(mut s: Sender, i: u64, at: u64) {
+    s.jobs[i].deadline_ns = std.num.max(s.jobs[i].deadline_ns, at.saturating_add(s.policy.rpc_timeout_ns))
+}
+
+/// Queues a request again, at once or after `flood`.
+priv fn Sender.defer_request(mut s: Sender, id: u64, flood: Option<u64>) {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].wire == .Some(id) {
+            s.jobs[i].wire = .None
+            s.jobs[i].not_before_ns = flood ?? 0
+            if flood is .Some(at) { s.extend_deadline(i, at) }
+            return
+        }
+    }
+}
+
+/// A rejected message is safe to repack. A lost reply is ambiguous, so respect Replay.
+pub fn Sender.lost(mut s: Sender, first: u64, disconnected: bool) {
+    let old = std.mem.replace(mut s.jobs, Vec.new_linear<Pending>())
+    for p in move old {
+        if disconnected { p.packet_index = .None }
+        let affected = p.wire is .Some(id) && id < first
+        if p.job.replay == .Once && (affected || disconnected) {
+            let Pending { job, .. } = move p
+            Job.cancel_with(move job, .Dropped { sent: affected })
+        } else if affected && p.retries >= s.policy.max_reconnect_attempts {
+            let Pending { job, .. } = move p
+            Job.cancel_with(move job, .Transport)
+        } else {
+            if affected {
+                p.wire = .None
+                p.retries += 1
+            }
+            s.jobs.push_linear(move p)
+        }
+    }
+}
+
+priv fn Sender.read_config(mut s: Sender, body: [u8]) fails { TlError } {
+    let c = TlCursor.new()
+    let config = blueblood.tl.HelpGetConfig.decode_result(mut c, body)?
+    c.expect_eof(body)?
+    collect_endpoints(config, mut s.endpoints)
+}
+
+priv fn collect_endpoints(config: blueblood.tl.Config, mut endpoints: Vec<DcEndpoint>) {
+    for opt in config.dc_options {
+        if opt.cdn || opt.media_only || opt.secret.is_some() || opt.port <= 0 || opt.port > 65535 { continue }
+        if (try std.sys.SocketAddr.parse_ip(opt.ip_address, opt.port.to_u16())).is_err() { continue }
+        endpoints.push(DcEndpoint { dc_id: opt.id, ip: opt.ip_address.clone(), port: opt.port.to_u16(),
+            is_v6: opt.ipv6, media_only: opt.media_only, tcpo_only: opt.tcpo_only })
+    }
+}
+
+pub fn Sender.reset_timers(mut s: Sender, now_ns: u64) {
+    s.saturated = false
+    s.ping_at = now_ns.saturating_add(s.policy.ping_interval_ns)
+    s.ping = .None
+    s.ack_at = .None
+}
+
+pub fn Sender.on_event(mut s: Sender, mut mtp: EncryptedMtp, mut init_acked: bool,
+    mut init_req_id: Option<u64>, move event: SessionEvent, now_ns: u64, mut packets: Vec<Vec<u8>>)
+    needs { LibCrypto, std.sys.Clock, std.sys.Random }
+    fails { SessionError, CryptoError, std.os.Errno, TlError } {
+    s.saturated = false
+    match move event {
+        .Result { request_id, body } => {
+            if init_req_id == .Some(request_id) {
+                s.read_config(body)?
+                init_req_id = .None
+                init_acked = true
+            } else { s.resolve(request_id, .Ok(move body)) }
+        }
+        .Error { request_id, error } => {
+            let delay = s.policy.flood_until_ns(now_ns, error)
+            if s.ping == .Some(request_id) { s.ping = .None }
+            else if init_req_id == .Some(request_id) {
+                init_req_id = .None
+                if delay is .Some(at) {
+                    s.init_after = at
+                    for i in 0..s.jobs.len() { s.extend_deadline(i, at) }
+                } else {
+                    s.cancel_all(.Rpc { error: move error })
+                    fail .InvalidBodyLength
+                }
+            } else if delay.is_some() { s.defer_request(request_id, delay) }
+            else { s.resolve(request_id, .Err(.Rpc { error: move error })) }
+        }
+        .Resend { request_id, .. } => {
+            if init_req_id == .Some(request_id) { init_req_id = .None }
+            else if s.ping == .Some(request_id) {
+                s.ping = .None
+                s.ping_at = now_ns
+            } else { s.defer_request(request_id, .None) }
+        }
+        .BadMessage { request_id, code } => {
+            if code == 32 || code == 33 {
+                mtp.renew_session()?
+                s.lost(std.u64.MAX, false)
+                init_acked = false
+                init_req_id = .None
+                s.reset_timers(now_ns)
+                packets.clear()
+            } else if init_req_id == .Some(request_id) { fail .BadMessageId }
+            else if s.ping == .Some(request_id) { s.ping = .None }
+            else { s.resolve(request_id, .Err(.Protocol)) }
+        }
+        .NewSession { first_id, .. } => {
+            for p in s.jobs {
+                if p.wire is .Some(id) && id < first_id { let _ = mtp.forget_request(id) }
+            }
+            if init_req_id is .Some(id) && id < first_id {
+                let _ = mtp.forget_request(id)
+                init_req_id = .None
+            }
+            if s.ping is .Some(id) && id < first_id {
+                let _ = mtp.forget_request(id)
+                s.ping = .None
+            }
+            s.lost(first_id, false)
+            s.notices.push(.NewSession { dc_id: s.dc_id })
+        }
+        .Message { body, .. } => {
+            s.notices.push(.Message { update: Box.new(RawUpdate { dc_id: s.dc_id, body: move body }) })
+        }
+        .Ping { id, ping_id, .. } => {
+            let buf = std.bytes.Bytes.new()
+            mtp.pack_pong(id, ping_id, mut buf)?
+            packets.push(buf.into_vec())
+        }
+        .Pong { request_id, ping_id } => {
+            if s.ping == .Some(request_id) { s.ping = .None }
+            else {
+                let buf = std.bytes.Bytes.new()
+                buf.push_u32_le(CID_PONG)
+                buf.push_u64_le(request_id)
+                buf.push_u64_le(ping_id.to_u64())
+                s.resolve(request_id, .Ok(buf.into_vec()))
+            }
+        }
+        .FutureSalts { request_id, now, salts } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_u32_le(CID_FUTURE_SALTS)
+            buf.push_u64_le(request_id)
+            buf.push_u32_le(now.to_u32())
+            buf.push_u32_le(salts.len().to_u32())
+            for salt in salts {
+                buf.push_u32_le(salt.since.to_u32())
+                buf.push_u32_le(salt.until.to_u32())
+                buf.push_u64_le(salt.salt.to_u64())
+            }
+            s.resolve(request_id, .Ok(buf.into_vec()))
+        }
+        .Acknowledged { .. } => {}
+    }
+}
+
+pub fn Sender.next_deadline_ns(s: Sender, window: SendWindow, init_req_id: Option<u64>) -> Option<u64> {
+    let next = std.num.min(rpc_deadline(s), std.num.min(s.ping_at, s.ack_at ?? std.u64.MAX))
+    if window == .Initializing && init_req_id.is_none() { next = std.num.min(next, s.init_after) }
+    if window == .Open && !s.saturated {
+        for p in s.jobs {
+            if p.wire.is_none() { next = std.num.min(next, p.not_before_ns) }
+        }
+    }
+    .Some(next)
+}
+
+pub fn Sender.on_timer(mut s: Sender, mut mtp: EncryptedMtp, window: SendWindow,
+    mut init_req_id: Option<u64>, now_ns: u64, mut packets: Vec<Vec<u8>>)
+    needs { LibCrypto, std.sys.Clock, std.sys.Random }
+    fails { SessionError, CryptoError, std.os.Errno } {
+    for id in expire_jobs(mut s, now_ns) { let _ = mtp.forget_request(id) }
+    if window == .Initializing && init_req_id.is_none() && now_ns >= s.init_after {
+        let buf = std.bytes.Bytes.new()
+        init_req_id = .Some(mtp.pack_request(s.init_body, mut buf)?)
+        packets.push(buf.into_vec())
+    }
+    if window == .Open {
+        let size: u64 = 0
+        let i: u64 = 0
+        while i < s.jobs.len() {
+            if s.jobs[i].wire.is_some() || s.jobs[i].not_before_ns > now_ns {
+                i += 1
+                continue
+            }
+            // Leave a flight for the keepalive. An incoming result frees capacity.
+            s.saturated = mtp.state.flights.len() >= 4095
+            if s.saturated { break }
+            let buf = std.bytes.Bytes.new()
+            let id = mtp.pack_request(s.jobs[i].job.body, mut buf) catch {
+                SessionError.InvalidBodyLength => {
+                    if s.jobs.try_remove(i) is .Some(p) {
+                        let Pending { job, .. } = move p
+                        Job.cancel_with(move job, .Protocol)
+                    }
+                    continue
+                }
+                _ => ?
+            }
+            s.jobs[i].wire = .Some(id)
+            s.jobs[i].packet_index = .Some(packets.len())
+            s.jobs[i].write_start = std.u64.MAX
+            i += 1
+            size += buf.len()
+            packets.push(buf.into_vec())
+            if size >= 262144 || packets.len() >= 64 { break }
+        }
+    }
+    if now_ns >= s.ping_at {
+        if s.ping.is_some() { fail .BadMessageId }
+        let buf = std.bytes.Bytes.new()
+        s.ping = .Some(mtp.ping_delay_disconnect(now_ns.to_i64(), s.policy.ping_disconnect_delay_s, mut buf)?)
+        packets.push(buf.into_vec())
+        s.ping_at = now_ns.saturating_add(s.policy.ping_interval_ns)
+    }
+    if mtp.pending_acks() == 0 { s.ack_at = .None }
+    else {
+        let at = s.ack_at ?? now_ns.saturating_add(s.policy.ack_flush_delay_ns)
+        if now_ns >= at {
+            let buf = std.bytes.Bytes.new()
+            if mtp.flush_acks(mut buf)? { packets.push(buf.into_vec()) }
+            s.ack_at = .None
+        } else { s.ack_at = .Some(at) }
+    }
+}

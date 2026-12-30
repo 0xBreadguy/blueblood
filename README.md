@@ -1,0 +1,339 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg" />
+  <img alt="blueblood, an MTProto 2.0 stack written in Blood" src="assets/hero-light.svg" width="380" />
+</picture>
+
+# blueblood
+
+![Language: Blood](https://img.shields.io/badge/language-Blood%200.0.28-B8622C?style=flat-square)
+![Protocol: MTProto 2.0](https://img.shields.io/badge/protocol-MTProto%202.0-2446D8?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-3B4A6B?style=flat-square)
+![Status: Experimental](https://img.shields.io/badge/status-experimental-2F8577?style=flat-square)
+
+**Build on Telegram at native speed, and test the whole client without an account.**
+
+Blueblood is a typed Telegram client and a modular core for MTProto 2.0, the encrypted protocol Telegram apps speak. It's written in [Blood](https://github.com/anomalyco/blood). Use the full client, pick up individual modules, or call the key exchange and packet encryption from another language through a C library.
+
+[Why it exists](#between-telethon-and-grammers) · [Offline testing](#a-telegram-that-fits-on-localhost) · [Use it your way](#take-the-client-or-just-the-crypto) · [How it works](#how-it-works) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart)
+
+> **Experimental and unofficial.** Blueblood is independent and not affiliated with Telegram Messenger Inc. Nothing here has been audited, including the custom AES-NI C code, the session files and Blood's own pre-alpha crypto library. Treat it as testing-only, and keep `blueblood.unaudited` and real Telegram accounts out of production until it's been independently reviewed.
+
+## Between Telethon and grammers
+
+If you're building something that talks to Telegram as a client, you'll probably start with one of two good libraries. [Telethon](https://codeberg.org/Lonami/Telethon) gets you moving quickly in Python, and you pay for the interpreter on every launch and every decoded response. [grammers](https://codeberg.org/Lonami/grammers) gives you native speed in Rust.
+
+Blueblood is a third option, built around how fast you can change protocol code and find out whether it still works.
+
+- **Compared with Telethon, it's native.** Unzipping and decoding a page of 100 dialogs takes 48 µs instead of 226 µs. A fresh process starts in 0.69 ms instead of 176 ms, which adds up when a script or an agent launches it over and over.
+- **Compared with grammers, speed is roughly a draw.** Blueblood decodes that same page 1.7× faster and starts a fresh process slightly faster (0.69 ms vs 0.85 ms, with no dynamic `libcrypto` load), Rust is faster at Full framing, and bulk encryption and TCP loopback are even. The [full table](#benchmarks) shows both sides.
+- **The feedback covers the whole client.** Checking, linting and testing are three commands in one toolchain. The tests sign in, change data centers and restart, so you (or your coding agent) learn quickly when a protocol edit breaks something far away from it.
+
+We chose Blood over Rust for that iteration pace. It's a design goal, and the benchmarks below don't measure compile times.
+
+## A Telegram that fits on localhost
+
+Testing a Telegram client usually means a phone number, a login code and a flood wait when you retry too often. Blueblood's 130 tests need none of that. They bring their own Telegram: three mock data centers listening on `127.0.0.1`, with the real client talking to them over real TCP sockets.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/localhost-dc-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/localhost-dc-light.svg" />
+  <img alt="Offline test topology: Blueblood client over real TCP sockets to three mock data centers (DC 1, DC 2, DC 4) on 127.0.0.1, showing copper login migration and cobalt file migration" src="assets/localhost-dc-light.svg" width="660" />
+</picture>
+</p>
+
+The end-to-end tests cover the parts that tend to break:
+
+- **Signing in:** a 2048-bit Diffie–Hellman key exchange, a move to another data center halfway through login, and a two-factor password challenge.
+- **Moving files:** a complete upload, then a download that gets redirected to a different data center and continues from the same byte.
+- **Bad connections:** a flood wait and a dropped socket during a send, with the message keeping one ID throughout so Telegram can recognize the repeat.
+- **Restarting:** recovery from missed updates, then a restart that resumes every key and checkpoint from the encrypted session file.
+
+The mock servers read and write packets with a separate reference implementation, so the client's crypto isn't just agreeing with itself.
+
+## Take the client, or just the crypto
+
+| You want | Use | You get |
+|---|---|---|
+| A Telegram client in Blood | [`with_client`](src/client.blood) | Login, dialogs, messages, files and updates, with the network running on its own task |
+| Your own client in Blood | [src/auth.blood](src/auth.blood), [src/mtp.blood](src/mtp.blood), [src/transport.blood](src/transport.blood) | A protocol core that takes bytes and returns bytes, so you own the sockets and the retries |
+| MTProto crypto in an app you already have | `libblueblood.so` and `blueblood.h` | 12 C functions for the key exchange, key handles, packet encryption and the math underneath |
+
+### From C, or anything that can call C
+
+You don't have to rewrite your app in Blood. Build the self-contained shared library and its generated header once, then link them from C, Rust, Go, Zig, Swift or Python. AWS-LC is statically linked with symbol prefixes (`anomaly_awslc_*`), so `libblueblood.so` (or `.dylib`) has no system OpenSSL dependency and won't collide with a host app's crypto library. Changes to your app don't rebuild Blueblood. CI compiles and runs a small C program against the library on every push to `main`.
+
+```c
+#include "blueblood.h"
+
+blood_thread_enter();                              // on each thread, before its first call
+uint64_t key = blueblood_key_new(auth_key, 256);   // 0 means it failed
+int32_t ok = blueblood_seal(key, blueblood_Direction_ClientToServer,
+                            body, body_len,        // padded packet body, encrypted in place
+                            msg_key, 16);          // 1 means success
+blueblood_key_free(key);                           // wipes the key
+blood_thread_leave();
+```
+
+The library covers the handshake and packet encryption. Sessions, framing, message codecs and the client itself are only available from Blood today. The status codes and calling rules are at the top of [src/cabi.blood](src/cabi.blood).
+
+### From Blood
+
+`with_client` opens the session, starts the network task, runs your code and shuts everything down again. Your code gets a `Client` and a channel of pushed updates.
+
+```blood
+let cfg = ClientConfig {
+    api_id: 12345, api_hash: "...", system_version: "Linux", app_version: "1.0",
+    transport: .Intermediate, obfuscated: true,
+    store_path: .Some("account.session"), store_key: .Some(wrapping_key),
+    dc_endpoints: [DcEndpoint { dc_id: 2, ip: "149.154.167.50", port: 443,
+        is_v6: false, media_only: false, tcpo_only: false }],
+}
+let result = with_client(cfg) { c, notices => try {
+    if c.signed_in_user() == 0 {
+        let sent = c.request_login_code(phone)?
+        match c.sign_in(sent, ask_for_code())? {
+            .Authorized { .. } => {}
+            .PasswordRequired => { let _ = c.check_password(ask_for_password())? }
+            .SignUpRequired { phone_code_hash } => fail .SignUpRequired { phone_code_hash: phone_code_hash }
+        }
+    }
+    for update in c.catch_up()? { handle(update) }
+    c.ack_updates()
+    while notices.try_recv() is .Ok(notice) {
+        for update in c.process_notice(notice)? { handle(update) }
+        c.ack_updates()
+    }
+    let seen: u64 = 0
+    let pages = c.iter_dialogs(.Some(50))
+    while pages.next(mut c)?.is_some() { seen += 1 }
+    seen
+} }?                      // failed to open or save the session
+let dialogs = result?    // failed inside your code
+```
+
+The client takes care of the awkward parts:
+
+- **Data center moves.** A `PHONE_MIGRATE` or `NETWORK_MIGRATE` answer switches the home data center and repeats the call. A `FILE_MIGRATE` continues from the same byte and copies your authorization only if the destination asks for it.
+- **Waits and dropped connections.** It sleeps through flood waits up to `flood_sleep_threshold_s` (60 seconds by default) and returns longer ones to you. After a reconnect, it resends only the calls that are safe to repeat. A message keeps its `random_id`, so Telegram can recognize the repeat.
+- **Missed updates.** Call `ack_updates()` after handling a whole batch. On restart, `catch_up()` resumes from the last saved checkpoint, so your handler may see an update twice. A `Lagged` notice triggers the same recovery.
+
+It can't register new accounts or attach an uploaded file to a message yet. Downloads that Telegram redirects to a CDN fail with `CdnUnsupported`.
+
+## How it works
+
+Every encrypted MTProto packet has the same three parts: which key it uses, a fingerprint of the message, and the encrypted payload.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/packet-strip-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/packet-strip-light.svg" />
+  <img alt="MTProto 2.0 packet layout: 8-byte auth_key_id, 16-byte msg_key, AES-256-IGE encrypted payload" src="assets/packet-strip-light.svg" width="660" />
+</picture>
+</p>
+
+1. **Agree on a key.** Three handshake states check each server reply and finish with an `AuthKey`. The code never touches a socket.
+2. **Pack and unpack.** `EncryptedMtp` encrypts requests, authenticates replies, rejects replays and matches each answer to its call. A batch takes effect only if every message in it passes validation.
+3. **Move the bytes.** `Connection` handles Telegram's framing and optional obfuscation, including reads that end halfway through a frame.
+4. **Run the account.** One background task owns the connections to every data center and never blocks on a socket. The `Client` you call sits on top.
+
+**Keys and sockets have exactly one owner.** `AuthKey`, `Aes256Ctr`, `Connection`, `EncryptedMtp`, `OpenStore` and `Client` are linear types, which means the compiler rejects code that copies one or forgets to close it. Closing an `AuthKey` wipes its memory. A forgotten key or a duplicated session becomes a build error, which is a much better place for you or a coding agent to find out.
+
+**Sessions are encrypted on disk.** Set `store_path` and a 32-byte `store_key` to skip the key exchange after a restart. Keep that key somewhere other than beside the file. A lock stops a second client from opening the same session, and an older build refuses a newer file instead of damaging it.
+
+<details>
+<summary><b>Session file details</b></summary>
+
+<br>
+
+[src/session_store.blood](src/session_store.blood) saves the home data center, user ID, every data center's 256-byte authorization key with its addresses, salt and clock offset, the peer cache and the update checkpoint. Restarting reuses the keys with a fresh session ID and counters.
+
+A new key, a home data center change and a logout are queued for immediate save on the background saver task. Peer, salt and update changes share a write about once a second, and the final state is always written synchronously before `with_client` returns. If that last write fails, `with_client` fails too, even though your code ran.
+
+The record starts with `BBSS`, a little-endian schema epoch (`1`) and the payload length. AES-256-GCM authenticates the header, the test mode flag and the set of trusted RSA fingerprints. It encrypts the payload with a fresh 12-byte nonce. Load and save both refuse any schema epoch newer than `1`. The lock is held for as long as the client runs, so a second client fails with `Locked` instead of getting the shared key revoked. Each save authenticates the existing record, writes a mode-0600 sibling file, flushes it and renames it into place. Nothing detects an older valid file being put back.
+
+</details>
+
+<details>
+<summary><b>Driving the protocol core yourself</b></summary>
+
+<br>
+
+Choose Abridged, Intermediate or Full framing. Obfuscation supports Abridged and Intermediate. The receive loop decrypts only newly arrived bytes.
+
+- **Handshake.** The states in [src/auth.blood](src/auth.blood) complete RSA-Pad and 2048-bit Diffie–Hellman. If the server asks for another key with `dh_gen_retry`, `on_dh_gen` returns the packet to send and the state for its answer, up to five times. You end up with an `AuthKey`, a salt and a clock offset in **seconds**. Multiply the offset by a billion when setting `EncryptedMtp.clock_offset_ns`.
+- **Requests.** `pack_request` returns the inner request ID. Keep the request body until you get a result, error or resend event, or call `forget_request` to stop waiting for one.
+- **Replies.** `receive` authenticates the packet, checks replay and time bounds, unpacks containers and gzip, and matches replies to pending calls. Inside a container, repeated messages and those below the replay window are skipped (content messages among them are re-acknowledged), while unseen delayed messages are still delivered.
+- **Housekeeping.** The next request carries pending acknowledgements. Call `flush_acks` when idle. Salt and clock corrections produce a `Resend` event so you can repack the original request. A flood wait arrives as `FloodWait { seconds }`, and the retry policy is yours.
+
+On supported x86-64 CPUs, Blueblood selects its own AES-NI implementation of AES-256-IGE at runtime. The fallback builds IGE from AWS-LC EVP operations. Both paths use AWS-LC EVP for SHA-256, and the obfuscated transport uses AWS-LC EVP for AES-256-CTR. `./blueblood selftest` reports kernel 2 for AES-NI or 1 for the EVP fallback.
+
+</details>
+
+<details>
+<summary><b>Source map</b></summary>
+
+<br>
+
+| Code | Responsibility |
+|---|---|
+| [src/transport.blood](src/transport.blood) and [src/io.blood](src/io.blood) | Frame lengths, Full sequence numbers and CRC32, obfuscation header, directional AES-CTR streams and socket I/O |
+| [src/crypto.blood](src/crypto.blood) and [src/mtproto_crypto.c](src/mtproto_crypto.c) | Key lifetime, packet encryption and authentication, and AWS-LC primitives for the handshake |
+| [src/auth.blood](src/auth.blood) | The authorization key exchange |
+| [src/mtp.blood](src/mtp.blood) | Encrypted envelopes, service messages, future salts, acknowledgements, RPC errors and ping/pong |
+| [src/tl_parser.blood](src/tl_parser.blood) and [src/tl_codegen.blood](src/tl_codegen.blood) | Parse Type Language (TL) schemas and generate codecs for selected roots and their dependencies |
+| [src/tl.blood](src/tl.blood) and [src/layer233.blood](src/layer233.blood) | Bounded binary cursor, gzip limits and generated Layer 233 codecs for login, dialogs, messages, files and updates. Only the client's half ships: encoders for requests and decoders for results |
+| [src/contracts.blood](src/contracts.blood) | Configuration, the persisted session, and the commands and errors that cross between the client and the pool |
+| [src/retry.blood](src/retry.blood), [src/sender.blood](src/sender.blood) and [src/pool.blood](src/pool.blood) | Backoff and flood waits, the request queue of one data center, and the task that owns every connection, key exchange and authorization transfer |
+| [src/srp.blood](src/srp.blood) | Two-factor sign-in with the Secure Remote Password protocol (SRP), and the MD5 checksum Telegram wants for small uploads |
+| [src/session_store.blood](src/session_store.blood) | The encrypted session file and its lock |
+| [src/peers.blood](src/peers.blood), [src/updates.blood](src/updates.blood) and [src/files.blood](src/files.blood) | Access-hash cache, update ordering and gap recovery, and part planning for uploads and downloads |
+| [src/client.blood](src/client.blood) | `with_client` and the typed calls |
+| [tests/mock_dc_tests.blood](tests/mock_dc_tests.blood) and [tests/e2e_tests.blood](tests/e2e_tests.blood) | The scripted data centers and the end-to-end tests that use them |
+| [src/probe.blood](src/probe.blood) | Optional live checks against Telegram's test servers |
+| [src/cabi.blood](src/cabi.blood) | C entry points for the key exchange, modular exponentiation and packet operations |
+
+</details>
+
+## Benchmarks
+
+These ratios compare median times on one Linux x86-64 laptop (Intel Core i7-1260P).
+
+| Workload | Against Telethon | Against grammers |
+|---|---:|---:|
+| Unzip and decode 100 dialogs | **4.7× faster** | **1.7× faster** |
+| Factor three `pq` values (a handshake step) | **106× faster** | **8.3× faster** |
+| Parse the TL schema | **2.7× faster** | **1.4× faster** |
+| Request and reply over local TCP | **1.9× faster** | too close to call |
+| Encrypt and decrypt 64 KiB | **1.4× faster** | about even |
+| Frame 64 KiB with Full transport | **5.3× faster** | 1.8× slower |
+| Start a fresh process | **256× faster** | **1.2× faster** |
+
+<details>
+<summary><b>Every measurement, with ranges and method</b></summary>
+
+<br>
+
+Each cell shows **median microseconds per iteration (minimum–maximum)** across seven interleaved rounds. The Python 3.13.18 harness uses Telethon 1.46.0, cryptg 0.6.1 for IGE, cryptography 51.0.1 for CTR and a fixture-specific dialogs decoder. Rust uses grammers 0.12 with rustc 1.101.0. Blood 0.0.28 (with statically linked AWS-LC) and Rust both use native CPU tuning and ThinLTO. The Blood self-test reported kernel 2.
+
+| Workload | Python | Rust | Blood |
+|---|---:|---:|---:|
+| MTProto 64 B | 4.03 (3.91–4.21) | 0.58 (0.54–0.61) | 0.80 (0.77–0.85) |
+| MTProto 4 KiB | 16.12 (15.82–16.48) | 9.25 (9.20–9.37) | 9.40 (9.36–9.55) |
+| MTProto 64 KiB | 200.0 (191.9–203.2) | 144.2 (142.3–156.8) | 142.2 (142.1–148.4) |
+| MTProto 1 MiB | 3309.6 (3272.4–3454.6) | 2371.6 (2353.6–2527.1) | 2308.1 (2303.6–2370.9) |
+| AES-CTR 64 KiB | 16.77 (16.16–17.97) | 14.15 (13.80–14.84) | 14.88 (14.63–16.00) |
+| Full 64 KiB | 26.47 (25.64–26.74) | 2.75 (2.69–2.76) | 4.95 (4.75–5.03) |
+| Abridged 1 KiB | 0.33 (0.32–0.35) | 0.008 (0.008–0.009) | 0.012 (0.011–0.013) |
+| Three pq inputs | 55325.9 (51566.5–55750.0) | 4343.7 (4244.2–4386.0) | 521.8 (520.2–537.0) |
+| Schema parse¹ | 5625.2 (5448.7–5691.1) | 2894.4 (2833.0–2918.6) | 2053.8 (2015.4–2100.4) |
+| Gzip + 100 dialogs | 225.9 (218.0–233.1) | 80.52 (79.20–94.56) | 47.59 (46.94–50.39) |
+| TCP round trip² | 22.38 (21.23–23.35) | 11.31 (9.88–23.81) | 11.73 (10.34–12.57) |
+
+The MTProto rows time one client encryption and one server-packet decryption. The dialogs row includes gzip inflation and decoding a 25,040-byte Layer 233 response. Rust and Blood reuse the decompression output buffer. The harness also records pure Blood and pyaes samples separately.
+
+¹ All ten comparable workloads matched on checksums, with pq normalized per iteration. Schema parsing is timed separately because the parsers handle built-ins and inferred constructor IDs differently. The runner requires a stable result from each parser across every round.
+
+² Each iteration is one of 500 sequential requests over an established Intermediate socket. All three clients build every request live, with a clock-based message ID, fresh random padding and new encryption. Rust uses grammers’ `push` and `finalize`, and Blood uses `pack_request`. Blood pads with 12–1,024 random bytes and tracks each request until its reply. Rust and Python pad this request with 32 bytes, so Blood encrypts and sends larger packets on average. The server checks the key ID and returns a prebuilt encrypted reply, which the client authenticates and decrypts without dispatching it. Median batch times in milliseconds were 11.19 (10.62–11.68) in Python, 5.65 (4.94–11.91) in Rust and 5.87 (5.17–6.29) in Blood. The loopback also measures framing, socket I/O and scheduling. It excludes key exchange, service dispatch and real network latency.
+
+Fresh-process `--version` time in milliseconds over 11 runs was 176.4 (167.5–221.2) for Python, 0.85 (0.77–1.06) for Rust and 0.69 (0.55–0.93) for Blood. This includes Python imports. Rust starts Tokio only for the TCP workload.
+
+</details>
+
+<details>
+<summary><b>Run them yourself</b></summary>
+
+<br>
+
+Use Linux x86-64 with the [Quickstart](#quickstart) prerequisites, Rust/Cargo and Python 3.10+. The runner builds the locked Rust benchmark crate and creates `bench/python_telethon/.venv` with pinned Telethon, cryptg, cryptography and pyaes packages (pass `--offline` if you want to run strictly from populated Cargo and uv/pip caches). The workload uses only [fixtures](fixtures/) and `127.0.0.1`.
+
+```bash
+python3 -m unittest discover -s bench
+python3 bench/run_3way.py 7
+```
+
+The runner builds the CLI and shared library, runs the offline self-test and records 11 fresh-process wall-time and peak-memory samples per target. It warms each suite once, reverses the order every round and writes the samples to `bench/results_3way.json`. A missing workload, duplicate row, changing checksum, failed parity check or fresh process that does different work exits nonzero.
+
+</details>
+
+## Quickstart
+
+You'll need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang 16+. No system OpenSSL or Homebrew packages are required: Blood fetches and SHA-256-verifies the pinned symbol-prefixed AWS-LC static archive (`anomalyco/awslc` `v5.19.0-1`) on first build and reuses the local native cache thereafter (offline rebuilds work with `BLOOD_OFFLINE=1` once cached).
+
+```bash
+git clone https://github.com/0xBreadguy/blueblood.git
+cd blueblood
+blood check && blood lint && blood test
+```
+
+That runs the whole client against the mock data centers, and nothing leaves your machine. Then build what you need:
+
+```bash
+# The command-line tool, with a quick self-test
+BLOOD_CPU=native blood build blueblood.main --opt 3 --lto thin -o ./blueblood
+./blueblood selftest
+
+# The self-contained shared library and C header (.dylib on macOS)
+BLOOD_CPU=native blood build blueblood --opt 3 --lto thin --emit cdylib --emit-header ./blueblood.h -o ./libblueblood.so
+```
+
+`BLOOD_CPU=native` tunes for the machine you're on. Leave it out if the binary will run somewhere else.
+
+> **Check your Clang version first.** Blood warns about a loop-vectorization miscompile in **Clang 23.1.5** at `-O2`/`-O3`. Upgrade to Clang 23.1.8+ or set `BLOOD_CC` to another Clang 16+ driver when building optimized binaries.
+
+Verified on **Linux x86-64**, with a **macOS arm64** job running alongside it in GitHub Actions CI.
+
+<details>
+<summary><b>Let your coding agent set it up</b></summary>
+
+<br>
+
+Paste this into your agent from inside the cloned repo:
+
+```text
+Read README.md, AGENTS.md and .github/workflows/ci.yml. Confirm that Blood 0.0.28 and Clang 16+ are installed, and stop if `clang --version` reports 23.1.5. Run `blood check`, `blood lint` and `blood test`, then build the CLI and run `./blueblood selftest`. If I'm calling Blueblood from another language, also build `libblueblood.so` (or `libblueblood.dylib` on macOS) with `blueblood.h` and read the caller contract at the top of src/cabi.blood. Don't set BLUEBLOOD_LIVE or ask me for Telegram credentials. Report each command's exit code.
+```
+
+</details>
+
+<details>
+<summary><b>Try it against Telegram's test servers</b></summary>
+
+<br>
+
+Two optional probe commands talk to Telegram's test data centers, which hold separate accounts from production. Both refuse to open a socket unless you set `BLUEBLOOD_LIVE=1`.
+
+```bash
+export BLUEBLOOD_LIVE=1 BLUEBLOOD_API_ID=... BLUEBLOOD_API_HASH=...   # from https://my.telegram.org
+./blueblood probe-test-dc                                             # key exchange and two anonymous calls
+BLUEBLOOD_TEST_PHONE=9996621234 ./blueblood probe-test-account        # one pass over the whole client
+```
+
+`probe-test-account` accepts only Telegram's reserved `99966XYYYY` test numbers (test DCs 1–3), or a non-empty test server bot token in `BLUEBLOOD_TEST_BOT_TOKEN`. For phone accounts it writes a probe message to Saved Messages and makes a best-effort pass to delete it and log out.
+
+</details>
+
+<details>
+<summary><b>Regenerate the Layer 233 codecs</b></summary>
+
+<br>
+
+Run this from the repository root after building the CLI.
+
+```bash
+roots="initConnection invokeWithLayer invokeWithoutUpdates help.getConfig help.getNearestDc users.getUsers contacts.resolveUsername
+  auth.sendCode auth.resendCode auth.signIn auth.signUp auth.importBotAuthorization account.getPassword auth.checkPassword auth.exportAuthorization auth.importAuthorization auth.logOut
+  messages.Dialogs messages.getDialogs messages.getPeerDialogs messages.getHistory messages.getMessages channels.getMessages
+  messages.sendMessage messages.sendMedia messages.editMessage messages.forwardMessages messages.deleteMessages channels.deleteMessages messages.readHistory channels.readHistory
+  upload.getFile upload.saveFilePart upload.saveBigFilePart
+  updates.getState updates.getDifference updates.getChannelDifference"
+./blueblood gen --out src/layer233.blood fixtures/api.tl $roots
+./blueblood gen --server --out tests/layer233_server_tests.blood fixtures/api.tl $roots   # the mock server's half
+```
+
+</details>
+
+## License & attribution
+
+Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for third-party attribution covering the `grammers` Layer 233 TL schemas and test vectors (`MIT OR Apache-2.0`), static linkage to AWS-LC (`Apache-2.0 OR ISC` and inherited licenses in `LICENSE.aws-lc`), and benchmark dependencies.

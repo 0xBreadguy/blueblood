@@ -1,0 +1,325 @@
+namespace blueblood
+
+// ============================================================================
+// Safe Socket I/O Adapter (bounded frame reads, clean EOF vs UnexpectedEof)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StreamError {
+    UnexpectedEof { have: u64, need: u64 },
+    ReceiveLimit { limit: u64 },
+}
+
+/// Writes the complete `data` slice to a blocking socket (`std.sys.Net.send` writes all bytes).
+pub fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, data)?
+}
+
+/// Reads until `rx` holds at least `want` bytes, failing `UnexpectedEof` if the peer closes early.
+pub fn recv_at_least(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    want: u64,
+    max_chunk: u64,
+) needs { std.sys.Net } fails { std.sys.IoError, StreamError } {
+    let chunk = if max_chunk == 0 { 4096 } else { max_chunk }
+    while rx.len() < want {
+        let n = std.sys.Net.recv_upto(fd, mut rx, chunk)?
+        if n == 0 {
+            fail .UnexpectedEof { have: rx.len(), need: want }
+        }
+    }
+}
+
+/// Reads one Intermediate-framed packet from `fd` into `rx`, returning `.None` on clean EOF
+/// (0 bytes buffered when peer closed) or `.Some(span)` for a complete validated frame.
+/// Caller should call `rx.consume(span.next_offset)` after processing the frame.
+pub fn recv_intermediate_frame(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    max_payload: u64,
+) -> Option<UnpackedSpan> needs { std.sys.Net } fails { std.sys.IoError, TransportError, StreamError } {
+    loop {
+        match IntermediateTransport.decode(rx.view_of(), max_payload)? {
+            .Frame { span } => return .Some(span)
+            .QuickAck { .. } => fail .BadHeader
+            .NeedMore { minimum } => {
+                if minimum > max_payload + 4 {
+                    fail .ReceiveLimit { limit: max_payload + 4 }
+                }
+                let want = minimum - rx.len()
+                let ask = if want < 4096 { 4096 } else { want }
+                let n = std.sys.Net.recv_upto(fd, mut rx, ask)?
+                if n == 0 {
+                    if rx.is_empty() {
+                        return .None
+                    }
+                    fail .UnexpectedEof { have: rx.len(), need: minimum }
+                }
+            }
+        }
+    }
+}
+
+/// Owns both stream positions and the socket. A failed write or framing error
+/// makes the connection unusable, since some bytes may already be on the wire.
+pub linear struct Connection {
+    priv fd: std.os.Fd
+    priv kind: TransportKind
+    priv obf: Option<ObfuscatedTransport>
+    priv full: FullTransport
+    priv init: bool
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv written: u64 = 0
+    priv tx_off: u64 = 0
+    priv failed: bool = false
+    priv minimum: u64 = 4
+    priv read_size: u64 = 4096
+}
+
+pub fn Connection.new(move fd: std.os.Fd, kind: TransportKind) -> Connection {
+    Connection {
+        fd: move fd, kind: kind, obf: .None, full: FullTransport.new(), init: false,
+        rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(512),
+    }
+}
+
+priv fn Connection.with_cipher(move fd: std.os.Fd, move cipher: ObfuscatedTransport) -> Connection {
+    Connection {
+        fd: move fd, kind: cipher.kind, obf: .Some(move cipher), full: FullTransport.new(), init: true,
+        rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(512),
+    }
+}
+
+pub fn Connection.obfuscated(move fd: std.os.Fd, kind: TransportKind) -> Connection
+    needs { LibCrypto, std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, TransportError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    let cipher = ObfuscatedTransport.new(kind, mut header)?
+    errdefer ObfuscatedTransport.close(move cipher)
+    send_all(fd, header.view_of())?
+    Connection.with_cipher(move fd, move cipher)
+}
+
+pub fn Connection.accept_obfuscated(move fd: std.os.Fd) -> Connection
+    needs { LibCrypto, std.sys.Net }
+    fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    while header.len() < 64 {
+        let need = 64 - header.len()
+        if std.sys.Net.recv_upto(fd, mut header, need)? == 0 {
+            fail .UnexpectedEof { have: header.len(), need: 64 }
+        }
+    }
+    let cipher = accept_obfuscated_header(mut header.slice_mut(0, 64))?
+    Connection.with_cipher(move fd, move cipher)
+}
+
+pub fn Connection.close(move c: Connection) needs { LibCrypto, std.sys.Net } {
+    let Connection { fd, obf, .. } = move c
+    if move obf is .Some(t) { ObfuscatedTransport.close(move t) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn transform_frame(mut obf: Option<ObfuscatedTransport>, mut bytes: [u8], sending: bool)
+    needs { LibCrypto } fails { CryptoError } {
+    let .Some(t) = std.mem.replace(mut obf, .None) else { return }
+    let result = if sending { try t.encrypt_chunk(mut bytes) } else { try t.decrypt_chunk(mut bytes) }
+    let old = std.mem.replace(mut obf, .Some(move t))
+    if move old is .Some(unused) { ObfuscatedTransport.close(move unused) }
+    if result is .Err(e) { fail e }
+}
+
+pub fn Connection.from_nonblocking(move fd: std.os.Fd, kind: TransportKind) -> Connection
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Connection.new(move fd, kind)
+}
+
+pub fn Connection.obfuscated_nonblocking(move fd: std.os.Fd, kind: TransportKind) -> Connection
+    needs { LibCrypto, std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, TransportError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let header = std.bytes.Bytes.new()
+    let cipher = ObfuscatedTransport.new(kind, mut header)?
+    let c = Connection.with_cipher(move fd, move cipher)
+    c.tx = move header
+    move c
+}
+
+/// Borrow the descriptor for readiness registration without transferring ownership.
+pub fn Connection.fd(c: view Connection) -> std.os.BorrowedFd from { c } { c.fd.borrow() }
+
+pub fn Connection.has_pending_write(c: Connection) -> bool { c.tx_off < c.tx.len() }
+
+/// Stream offset just past the last queued byte. `written` reaches it once everything is sent.
+/// Derived from the buffer, so it also counts the obfuscated preamble.
+pub fn Connection.tx_queued(c: Connection) -> u64 { c.written + (c.tx.len() - c.tx_off) }
+
+/// tx[tx_off..] is always wire-ready, including the obfuscated preamble.
+pub fn Connection.queue_frame(mut c: Connection, payload: [u8])
+    needs { LibCrypto } fails { CryptoError, TransportError } {
+    if c.failed { fail .BadHeader }
+    if payload.is_empty() || payload.len() % 4 != 0 { fail TransportError.InvalidLength }
+    if payload.len() > DEFAULT_MAX_PAYLOAD {
+        fail .FrameTooLarge { got: payload.len(), limit: DEFAULT_MAX_PAYLOAD }
+    }
+    if c.tx_off >= 65536 && c.tx_off >= c.tx.len() / 2 {
+        c.tx.consume(c.tx_off)
+        c.tx_off = 0
+    }
+    let start = c.tx.len()
+    match c.kind {
+        .Abridged => {
+            let tr = AbridgedTransport { init: c.init }
+            tr.pack_into(payload, mut c.tx)
+        }
+        .Intermediate => {
+            let tr = IntermediateTransport { init: c.init }
+            tr.pack_into(payload, mut c.tx)
+        }
+        .Full => c.full.pack_into(payload, mut c.tx)
+    }
+    c.init = true
+    c.failed = true
+    let n = c.tx.len()
+    transform_frame(mut c.obf, mut c.tx.slice_mut(start, n), true)?
+    c.failed = false
+}
+
+pub fn Connection.flush(mut c: Connection) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    if c.failed { fail .BadHeader }
+    c.failed = true
+    while c.has_pending_write() {
+        let n = std.sys.Net.send_from(c.fd, c.tx, c.tx_off) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                c.failed = false
+                return false
+            }
+            _ => ?
+        }
+        if n == 0 {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+        }
+        c.tx_off += n
+        c.written += n
+    }
+    c.tx.clear()
+    c.tx_off = 0
+    c.failed = false
+    true
+}
+
+pub fn Connection.send_frame(mut c: Connection, payload: [u8])
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError } {
+    c.queue_frame(payload)?
+    c.failed = true
+    send_all(c.fd, c.tx.view_of()[c.tx_off..c.tx.len()])?
+    c.written += c.tx.len() - c.tx_off
+    c.tx.clear()
+    c.tx_off = 0
+    c.failed = false
+}
+
+/// One bounded read per turn. Only the appended suffix is ciphertext.
+pub fn Connection.feed(mut c: Connection) -> bool
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    if c.failed { fail .BadHeader }
+    let start = c.rx.len()
+    let limit = DEFAULT_MAX_PAYLOAD + 12
+    if start >= limit { fail .ReceiveLimit { limit: limit } }
+    c.failed = true
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(c.read_size, limit - start)) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            c.failed = false
+            return true
+        }
+        _ => ?
+    }
+    if n == 0 && start > 0 { fail .UnexpectedEof { have: start, need: c.minimum } }
+    if n > 0 { transform_frame(mut c.obf, mut c.rx.slice_mut(start, start + n), false)? }
+    c.failed = false
+    n > 0
+}
+
+priv fn Connection.next_span(mut c: Connection) -> Option<UnpackedSpan> fails { TransportError } {
+    if c.failed { fail .BadHeader }
+    c.failed = true
+    let decoded = match c.kind {
+        .Abridged => AbridgedTransport.decode(c.rx.view_of(), DEFAULT_MAX_PAYLOAD)?
+        .Intermediate => IntermediateTransport.decode(c.rx.view_of(), DEFAULT_MAX_PAYLOAD)?
+        .Full => c.full.decode(c.rx.view_of(), DEFAULT_MAX_PAYLOAD)?
+    }
+    if decoded is .QuickAck { .. } { fail .BadHeader }
+    c.failed = false
+    if decoded is .NeedMore { minimum } {
+        c.minimum = minimum
+        return .None
+    }
+    let .Frame { span } = decoded else { fail .BadHeader }
+    .Some(span)
+}
+
+pub fn Connection.next_frame(mut c: Connection) -> Option<Vec<u8>> fails { TransportError } {
+    let .Some(span) = c.next_span()? else { return .None }
+    c.take_frame(span)
+}
+
+priv fn Connection.take_frame(mut c: Connection, span: UnpackedSpan) -> Option<Vec<u8>> {
+    let payload = c.rx.view_of()[span.start..span.end].to_vec()
+    c.rx.consume(span.next_offset)
+    .Some(move payload)
+}
+
+pub fn Connection.recv_frame(mut c: Connection) -> Option<Vec<u8>>
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    let .Some(span) = connection_recv_span(mut c)? else { return .None }
+    c.take_frame(span)
+}
+
+priv fn connection_recv_span(mut c: Connection) -> Option<UnpackedSpan>
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    loop {
+        if c.next_span()? is .Some(span) { return .Some(span) }
+        if !c.feed()? { return .None }
+    }
+}
+
+priv fn local_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ip = std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+    let listener = std.sys.Net.listen(.V4 { ip: ip, port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(.V4 { ip: ip, port: port }, .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    (move client, move server)
+}
+
+priv fn obfuscated_pair() -> (Connection, Connection)
+    needs { LibCrypto, std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, CryptoError, TransportError, StreamError } {
+    let (x, y) = local_pair()?
+    let client = {
+        errdefer std.sys.Net.close_quiet(move y)
+        Connection.obfuscated(move x, .Intermediate)?
+    }
+    errdefer Connection.close(move client)
+    let peer = Connection.accept_obfuscated(move y)?
+    client.read_size = 37
+    peer.read_size = 19
+    (move client, move peer)
+}
+
+priv fn transfer(mut from: Connection, mut to: Connection, payload: [u8]) -> Vec<u8>
+    needs { LibCrypto, std.sys.Net } fails { std.sys.IoError, CryptoError, TransportError, StreamError } {
+    from.send_frame(payload)?
+    let .Some(frame) = to.recv_frame()? else { fail .BadHeader }
+    frame
+}

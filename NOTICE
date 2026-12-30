@@ -1,0 +1,111 @@
+Third-Party Notices and Attribution
+===================================
+
+Blueblood is an independent, unofficial MTProto 2.0 implementation and is not
+affiliated with, endorsed by, or sponsored by Telegram Messenger Inc.
+
+-------------------------------------------------------------------------------
+1. grammers (TL schemas, test vectors, and benchmark target)
+-------------------------------------------------------------------------------
+
+The following files and test fixtures in this repository are copied from or
+derived from `grammers` 0.12.0 (https://codeberg.org/Lonami/grammers),
+dual-licensed under the MIT License or the Apache License, Version 2.0:
+
+- `fixtures/api.tl` and `fixtures/mtproto.tl` — byte-identical copies of
+  `tl/api.tl` and `tl/mtproto.tl` from `grammers-tl-types` 0.12.0, which track
+  Telegram's published Layer 233 Type Language (TL) schema
+  (https://core.telegram.org/schema).
+- `src/layer233.blood` and `tests/layer233_server_tests.blood` — Blood wire codecs
+  generated from `fixtures/api.tl`.
+- Known-answer test vectors and recorded wire transcripts:
+  - `src/auth.blood`: recorded MTProto 2.0 handshake transcript from
+    `grammers-mtproto` 0.12.0 and `RSA_PAD` vector from `grammers-crypto` 0.12.0.
+  - `src/crypto.blood`: MTProto 2.0 KDF vector from `grammers-crypto` 0.12.0.
+  - `tests/srp_store_tests.blood`: SRP `check_calculations_2` vector from
+    `grammers-crypto` 0.12.0 (`two_factor_auth.rs`).
+  - `src/tl.blood`: `gzip_packed` wire packet from `grammers-mtproto` 0.12.0
+    (`manual_tl.rs`).
+- `bench/rust_grammers/` — Rust benchmark harness comparing against the
+  `grammers-*` crates from crates.io.
+
+MIT License notice for grammers:
+
+  Copyright (c) Lonami Exo and grammers contributors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+-------------------------------------------------------------------------------
+2. AWS-LC (statically linked via anomalyco/awslc)
+-------------------------------------------------------------------------------
+
+`package.blood` pins prebuilt, SHA-256-verified static archives from
+`anomalyco/awslc` `v5.19.0-1` (https://github.com/anomalyco/awslc), statically
+linking `libanomaly_awslc_crypto` (symbol-prefixed with `anomaly_awslc_`) for
+EVP hashing/ciphers, AES-256-GCM AEAD, PBKDF2, and BIGNUM arithmetic in
+`src/mtproto_crypto.c`. Those archives are built from AWS-LC `v5.19.0`
+(https://github.com/aws/aws-lc, commit
+`99ba05918ab9a80159d7404f8aefc2c21fb668ed`, with CPU Jitter Entropy disabled via
+`-DDISABLE_CPU_JITTER_ENTROPY=ON`). The archive bundle also includes
+`libanomaly_argon2` (`phc-winner-argon2` `20190702`, CC0-1.0 OR Apache-2.0) for
+shared use with Blood's `crypto.awslc` package, which Blueblood does not link.
+
+No AWS-LC source code or binaries are bundled in this repository; Blood fetches
+the pinned archive on demand into its local native cache. Anyone redistributing
+compiled Blueblood binaries or shared libraries statically linked against AWS-LC
+must include the full `LICENSE.aws-lc` and `NOTICE.aws-lc` files shipped inside
+the pinned archive (also available at
+https://github.com/aws/aws-lc/blob/v5.19.0/LICENSE).
+
+Upstream `NOTICE.aws-lc` (verbatim):
+
+  AWS-LC
+  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+Summary of licenses compiled into `libanomaly_awslc_crypto` (see
+`LICENSE.aws-lc` for full texts):
+
+- AWS-LC: Apache-2.0 OR ISC (Copyright Amazon.com, Inc. or its affiliates)
+- BoringSSL: ISC (Copyright 2014-2024 Google Inc., Brian Smith, Robert Nagy,
+  Arm Ltd) and Apache-2.0 (Copyright 2025-2026 Google Inc.)
+- OpenSSL / SSLeay: Apache-2.0 (Copyright 1998-2011 The OpenSSL Project;
+  Copyright 1995-1998 Eric Young; contributions by Sun Microsystems, Nokia, and
+  Intel Corporation)
+- mlkem-native, mldsa-native, slhdsa-c: Apache-2.0 OR ISC OR MIT
+- Fiat Cryptography: MIT (Copyright 2015-2020 the fiat-crypto authors)
+- s2n-bignum: Apache-2.0 OR ISC OR MIT-0 (Copyright Amazon.com, Inc. or its
+  affiliates)
+- Keccak / AES reference implementations: CC0 (Public Domain)
+
+-------------------------------------------------------------------------------
+3. Telethon (benchmark target)
+-------------------------------------------------------------------------------
+
+`bench/python_telethon/bench_python.py` imports Telethon (Copyright Lonami Exo,
+MIT License, https://codeberg.org/Lonami/Telethon) alongside `cryptg`,
+`cryptography`, and `pyaes` as external Python benchmark dependencies. No
+Telethon source code is vendored in this repository.
+
+-------------------------------------------------------------------------------
+4. Standard Cryptographic Test Vectors
+-------------------------------------------------------------------------------
+
+- NIST AES-GCM specification Test Case 16 (`tests/srp_store_tests.blood`)
+- RFC 1321 MD5 test vectors (`tests/srp_store_tests.blood`)
+- RFC 3526 Group 14 safe prime (`src/auth.blood`)

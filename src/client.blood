@@ -1,0 +1,1272 @@
+namespace blueblood
+
+// ============================================================================
+// High-Level Typed Telegram Client (`grammers-client`-parity API)
+// ============================================================================
+
+priv const MAX_MIGRATE_HOPS: u64 = 4
+priv const MAX_CATCH_UP_ROUNDS: u64 = 1000
+priv const DEFAULT_PAGE_LIMIT: i32 = 100
+
+/// Unified high-level error for `Client`, `PeerCache`, and `files.blood`.
+@derive(std.Eq, std.Show)
+pub enum ClientError {
+    Invoke { error: InvokeError },
+    Tl { error: TlError },
+    Srp { error: SrpError },
+    Crypto { error: CryptoError },
+    Session { error: SessionError },
+    Store { error: StoreError },
+    Io { error: std.sys.IoError },
+    MissingPeer { key: PeerKey },
+    CdnUnsupported,
+    InvalidState { detail: str },
+    SignUpRequired { phone_code_hash: str },
+    PasswordRequired,
+}
+
+/// Returned by `Client.request_login_code` and consumed by `Client.sign_in`.
+@derive(std.Eq, std.Show)
+pub struct LoginToken {
+    pub phone: str
+    pub phone_code_hash: str
+}
+
+/// Result of `Client.sign_in`.
+@derive(std.Eq, std.Show)
+pub enum SignInOutcome {
+    Authorized { user_id: i64 },
+    PasswordRequired,
+    SignUpRequired { phone_code_hash: str },
+}
+
+/// Linear high-level Telegram client handle. Owns the pool command sink, config,
+/// peer access-hash cache, and consumer-side update state tracker.
+pub linear struct Client {
+    priv tx: std.sync.Sink<Command>
+    pub config: ClientConfig
+    pub peers: PeerCache
+    pub updates: UpdateTracker
+    priv home_dc: i32
+    priv user_id: i64
+}
+
+/// Attaches a `Client` to an already-started pool command sink. `with_client` does this for you.
+pub fn Client.attach(
+    move tx: std.sync.Sink<Command>,
+    move cfg: ClientConfig,
+    move peers: PeerCache,
+    move updates: UpdateTracker,
+) -> Client {
+    let home = if cfg.dc_endpoints.find_index({ ep => !ep.media_only }) is .Some(i) {
+        cfg.dc_endpoints[i].dc_id
+    } else { 0i32 }
+    Client {
+        tx: move tx,
+        config: move cfg,
+        peers: move peers,
+        updates: move updates,
+        home_dc: home,
+        user_id: 0,
+    }
+}
+
+/// Cleanly signals shutdown (non-blocking) and releases the command sink.
+pub fn Client.close(move c: Client) {
+    let Client { tx, .. } = move c
+    send_fire_and_forget(tx, .Shutdown)
+    std.sync.Sink.release(move tx)
+}
+
+/// Returns the last known home DC ID (0 if not yet observed).
+pub fn Client.known_home_dc(c: Client) -> i32 {
+    c.home_dc
+}
+
+/// Returns the signed-in user's ID, or 0 when nobody is signed in. A saved session restores it.
+pub fn Client.signed_in_user(c: Client) -> i64 {
+    c.user_id
+}
+
+// ----------------------------------------------------------------------------
+// Client lifetime: session store, pool task and final save
+// ----------------------------------------------------------------------------
+
+/// Commands the pool may fall behind by before callers wait.
+priv const COMMAND_QUEUE: u64 = 64
+/// Updates `body` may leave unread before the pool reports `.Lagged` instead.
+priv const NOTICE_QUEUE: u64 = 256
+
+/// Runs `body` with a connected client and the stream of pushed updates, then shuts down.
+///
+/// With `cfg.store_path` and `cfg.store_key` set, this holds the store's lock throughout, resumes
+/// the saved session and keeps the file current. A new key, a home DC change and a logout are
+/// written at once, and peer and update changes in batches of about a second. The state at the end
+/// is always written before this returns, so a failure here can mean that `body` ran but its last
+/// changes were not saved.
+///
+/// `body` handles its own failures, for example with `{ c, notices => try ... }`. Pass each notice
+/// to `Client.process_notice` and call `Client.ack_updates` after handling the batch. `body` runs on the calling task and the network on another, so slow
+/// work such as `Client.check_password` doesn't stall it.
+@inline
+pub fn with_client<R>(
+    cfg: ClientConfig,
+    body: (mut Client, std.sync.Receiver<UpdateNotice>) -> R from { body },
+) -> R
+    needs { LibCrypto, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ClientError } {
+    let (store, initial) = open_session(cfg)?
+    let client_state = {
+        errdefer close_session(move store, move initial)
+        initial.home_dc = choose_home(cfg, initial)?
+        (
+            PeerCache.from_entries(initial.peers) catch { e => fail .Io { error: e } },
+            restored_updates(initial.updates) catch { e => fail .Io { error: e } },
+        )
+    }
+    let (peers, updates) = move client_state
+    let home_dc = initial.home_dc
+    let user_id = initial.user_id
+
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let commands = std.sync.Channel.new<Command>(COMMAND_QUEUE)
+    let notices = std.sync.Channel.new<UpdateNotice>(NOTICE_QUEUE)
+    defer std.sync.Channel.release(move notices)
+    // A fork can't take a linear value from its parent, so the pool receives its own through a channel.
+    let start = std.sync.Channel.new<PoolStart>(1)
+    defer drain_start(move start)
+    let snapshots = std.sync.Channel.new<SessionSnapshot>(1)
+    // Cancellation can stop the saver with a snapshot still queued.
+    defer drain_snapshots(move snapshots)
+
+    let client_cfg = cfg.clone()
+    client_cfg.store_key = .None
+    let client = Client.attach(commands.sink(), client_cfg.clone(), move peers, move updates)
+    client.home_dc = home_dc
+    client.user_id = user_id
+
+    if move start.try_send(PoolStart { initial: move initial, commands: move commands }) is .Err(.Full { item } | .Closed { item }) {
+        PoolStart.close(move item)
+    }
+    let file = std.sync.Mutex.new(move store)
+    let failure: Option<ClientError> = .None
+    let out = scope {
+        let saver = fork { save_snapshots(file, snapshots) }
+        let pool = fork { drive_pool(client_cfg, start, notices, stop.token(), snapshots)? }
+        let inbox = notices.with_receiver { r => r.share() }
+        let out = body(mut client, inbox)
+        std.sync.Receiver.release(move inbox)
+        Client.close(move client)
+        let last = std.tasks.Task.join(move pool)
+        std.sync.Channel.close(snapshots)
+        let unsaved = std.tasks.Task.join_ok(move saver)
+        match move last {
+            // Without a final snapshot, the saver's last word stands. Lost data outranks the reason.
+            .Err(e) => { failure = .Some(unsaved ?? e) }
+            .Ok(snap) => {
+                if (try save(file, snap)) is .Err(e) { failure = .Some(e) }
+                SessionSnapshot.close(move snap)
+            }
+        }
+        out
+    }
+    if move std.sync.Mutex.into_inner(move file) is .Some(s) { OpenStore.close(move s) }
+    if failure is .Some(e) { fail e }
+    out
+}
+
+/// What the pool task owns from the start.
+priv linear struct PoolStart {
+    initial: SessionSnapshot
+    commands: std.sync.Channel<Command>
+}
+
+priv fn PoolStart.close(move s: PoolStart) {
+    let PoolStart { initial, commands } = move s
+    SessionSnapshot.close(move initial)
+    std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Closed) }
+}
+
+priv fn drain_start(move ch: std.sync.Channel<PoolStart>) {
+    std.sync.Channel.close_drain(move ch) { move s => PoolStart.close(move s) }
+}
+
+priv fn drain_snapshots(move ch: std.sync.Channel<SessionSnapshot>) {
+    std.sync.Channel.close_drain(move ch) { move s => SessionSnapshot.close(move s) }
+}
+
+/// The saved home DC, or the first configured one when that can't be reached. A login cut short after
+/// a migration, and a logout, both leave a home DC with neither key nor address.
+priv fn choose_home(cfg: ClientConfig, saved: SessionSnapshot) -> i32 fails { ClientError } {
+    let home = saved.home_dc
+    if cfg.dc_endpoints.any({ ep => ep.dc_id == home && !ep.media_only }) { return home }
+    for d in saved.dcs {
+        if d.dc_id != home { continue }
+        if d.endpoints.any({ ep => !ep.media_only }) { return home }
+        // Another DC doesn't know this key, so guessing would look like a logout.
+        fail .InvalidState { detail: "no address for the saved home DC $home" }
+    }
+    let .Some(i) = cfg.dc_endpoints.find_index { ep => !ep.media_only } else {
+        fail .InvalidState { detail: "dc_endpoints has no home DC to connect to" }
+    }
+    cfg.dc_endpoints[i].dc_id
+}
+
+priv fn restored_updates(saved: Option<UpdateState>) -> UpdateTracker needs { std.sys.Random } fails { std.sys.IoError } {
+    if saved is .Some(state) { UpdateTracker.from_state(state)? } else { UpdateTracker.new()? }
+}
+
+priv fn open_session(cfg: ClientConfig) -> (Option<OpenStore>, SessionSnapshot)
+    needs { LibCrypto, std.sys.Fs } fails { ClientError } {
+    if cfg.store_path.is_some() != cfg.store_key.is_some() {
+        fail .InvalidState { detail: "store_path and store_key must be set together" }
+    }
+    let .Some(path) = cfg.store_path else { return (.None, SessionSnapshot.empty()) }
+    let .Some(key) = cfg.store_key else { return (.None, SessionSnapshot.empty()) }
+    let trust = trust_tag(cfg.test_mode, cfg.server_keys) catch { e => fail .Crypto { error: e } }
+    let (store, snap) = OpenStore.open(path, key, trust) catch {
+        std.sys.IoError { kind, path } => fail .Io { error: std.sys.IoError { kind: kind, path: path } }
+        CryptoError.InvalidLength | CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch | CryptoError.Backend =>
+            fail .Crypto { error: .Backend }
+        e => fail .Store { error: e }
+    }
+    (.Some(move store), move snap)
+}
+
+priv fn close_session(move store: Option<OpenStore>, move snap: SessionSnapshot) needs { std.sys.Fs } {
+    SessionSnapshot.close(move snap)
+    if move store is .Some(s) { OpenStore.close(move s) }
+}
+
+priv fn drive_pool(
+    cfg: ClientConfig,
+    start: std.sync.Channel<PoolStart>,
+    notices: std.sync.Channel<UpdateNotice>,
+    cancel: std.tasks.CancelToken,
+    snapshots: std.sync.Channel<SessionSnapshot>,
+) -> SessionSnapshot
+    needs { LibCrypto, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ClientError } {
+    let PoolStart { initial, commands } = start.recv() catch { std.sync.ChannelClosed {} => fail .Invoke { error: .Closed } }
+    let updates = notices.sink()
+    defer std.sync.Sink.release(move updates)
+    let dirty: Option<std.sync.Sink<SessionSnapshot>> = if cfg.store_path.is_some() { .Some(snapshots.sink()) } else { .None }
+    run_pool_owned(cfg, move initial, move commands, updates, cancel, move dirty) catch {
+        std.sys.IoError { kind, path } => fail .Io { error: std.sys.IoError { kind: kind, path: path } }
+        std.os.Errno { code } => fail .Io { error: std.sys.IoError { kind: .Other { code: code }, path: "" } }
+        CryptoError.InvalidLength | CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch | CryptoError.Backend =>
+            fail .Crypto { error: .Backend }
+        e => fail .Session { error: e }
+    }
+}
+
+/// Writes each snapshot the pool offers until the channel closes. Returns why the newest one is not
+/// on disk, if it isn't. An earlier failure doesn't matter once a later write succeeds.
+priv fn save_snapshots(file: std.sync.Mutex<Option<OpenStore>>, snapshots: std.sync.Channel<SessionSnapshot>)
+    -> Option<ClientError> needs { LibCrypto, std.sys.Fs, std.sys.Random } {
+    let unsaved: Option<ClientError> = .None
+    loop {
+        let snap = snapshots.recv() catch { std.sync.ChannelClosed {} => return unsaved }
+        unsaved = match move (try save(file, snap)) {
+            .Ok(_) => .None
+            .Err(e) => .Some(e)
+        }
+        SessionSnapshot.close(move snap)
+    }
+}
+
+/// Does nothing without a store.
+priv fn save(file: std.sync.Mutex<Option<OpenStore>>, snap: SessionSnapshot)
+    needs { LibCrypto, std.sys.Fs, std.sys.Random } fails { ClientError } {
+    file.with { store =>
+        if store is .Some(s) { save_to(s, snap)? }
+    }
+}
+
+priv fn save_to(store: OpenStore, snap: SessionSnapshot)
+    needs { LibCrypto, std.sys.Fs, std.sys.Random } fails { ClientError } {
+    store.save_snapshot(snap) catch {
+        std.sys.IoError { kind, path } => fail .Io { error: std.sys.IoError { kind: kind, path: path } }
+        std.os.Errno { code } => fail .Io { error: std.sys.IoError { kind: .Other { code: code }, path: "" } }
+        CryptoError.InvalidLength | CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch | CryptoError.Backend =>
+            fail .Crypto { error: .Backend }
+        e => fail .Store { error: e }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Internal command channel & TL wire helpers
+// ----------------------------------------------------------------------------
+
+priv fn send_fire_and_forget(tx: std.sync.Sink<Command>, move cmd: Command) {
+    match move tx.try_send(move cmd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => Command.cancel_with(move item, .Closed)
+        .Err(.Closed { item }) => Command.cancel_with(move item, .Closed)
+    }
+}
+
+priv fn send_command(tx: std.sync.Sink<Command>, move cmd: Command) fails { ClientError } {
+    match move tx.send(move cmd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            Command.cancel_with(move item, .Closed)
+            fail .Invoke { error: .Closed }
+        }
+        .Err(.Closed { item }) => {
+            Command.cancel_with(move item, .Closed)
+            fail .Invoke { error: .Closed }
+        }
+    }
+}
+
+priv fn send_command_best_effort(tx: std.sync.Sink<Command>, move cmd: Command) {
+    match move tx.send(move cmd) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => Command.cancel_with(move item, .Closed)
+        .Err(.Closed { item }) => Command.cancel_with(move item, .Closed)
+    }
+}
+
+priv fn decode_tl_body<T>(raw: [u8], f: (mut TlCursor, [u8]) -> Result<T, TlError>) -> T fails { ClientError } {
+    let outer = TlCursor.new()
+    if raw.len() >= 4 && read_u32_le(raw, 0) == CID_GZIP_PACKED {
+        let unpacked: Vec<u8> = []
+        let inner = outer.unpack_gzip_into(raw, mut unpacked) catch { e => fail .Tl { error: e } }
+        outer.expect_eof(raw) catch { e => fail .Tl { error: e } }
+        let res = match move f(mut inner, unpacked) {
+            .Ok(v) => v
+            .Err(e) => fail .Tl { error: e }
+        }
+        inner.expect_eof(unpacked) catch { e => fail .Tl { error: e } }
+        res
+    } else {
+        let res = match move f(mut outer, raw) {
+            .Ok(v) => v
+            .Err(e) => fail .Tl { error: e }
+        }
+        outer.expect_eof(raw) catch { e => fail .Tl { error: e } }
+        res
+    }
+}
+
+priv fn encode_tl_body(f: (mut std.bytes.Bytes) -> Result<(), TlError>) -> Vec<u8> fails { ClientError } {
+    let buf = std.bytes.Bytes.new()
+    match f(mut buf) {
+        .Ok(_) => {}
+        .Err(e) => fail .Tl { error: e }
+    }
+    buf.into_vec()
+}
+
+priv fn random_i64() -> i64 needs { std.sys.Random } fails { ClientError } {
+    let raw = std.sys.Random.bytes(8) catch { _ => fail .InvalidState { detail: "random_i64 entropy failed" } }
+    if raw.len() != 8 {
+        fail .InvalidState { detail: "random_i64 short entropy" }
+    }
+    read_i64_le(raw, 0)
+}
+
+/// Sends a serialized TL request over the pool command sink using a capacity-1 reply channel.
+pub fn Client.invoke_bytes(c: Client, target: Target, replay: Replay, move body: Vec<u8>) -> Vec<u8> fails { ClientError } {
+    let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    defer std.sync.Channel.release(move replies)
+    let job = Job {
+        target: target,
+        replay: replay,
+        body: move body,
+        reply: replies.sink(),
+    }
+    send_command(c.tx, .Invoke { job: move job })?
+    let ans = replies.recv() catch { std.sync.ChannelClosed {} => fail .Invoke { error: .Closed } }
+    match move ans {
+        .Ok(bytes) => bytes
+        .Err(err) => fail .Invoke { error: err }
+    }
+}
+
+priv fn Client.set_home(mut c: Client, dc_id: i32, user_id: i64) fails { ClientError } {
+    let replies = std.sync.Channel.new<Result<(), InvokeError>>(1)
+    defer std.sync.Channel.release(move replies)
+    send_command(c.tx, .SetHome { dc_id: dc_id, user_id: user_id, reply: replies.sink() })?
+    let ans = replies.recv() catch { std.sync.ChannelClosed {} => fail .Invoke { error: .Closed } }
+    match ans {
+        .Ok(_) => {
+            if c.user_id != 0 && c.user_id != user_id {
+                c.peers.clear()
+                c.updates.reset()
+            }
+            c.home_dc = dc_id
+            c.user_id = user_id
+        }
+        .Err(err) => fail .Invoke { error: err }
+    }
+}
+
+/// Exports authorization from the home DC to `dc_id` via `Command.ExportAuth`.
+pub fn Client.export_auth(c: Client, dc_id: i32) fails { ClientError } {
+    let replies = std.sync.Channel.new<Result<(), InvokeError>>(1)
+    defer std.sync.Channel.release(move replies)
+    send_command(c.tx, .ExportAuth { dc_id: dc_id, reply: replies.sink() })?
+    let ans = replies.recv() catch { std.sync.ChannelClosed {} => fail .Invoke { error: .Closed } }
+    match ans {
+        .Ok(_) => {}
+        .Err(err) => fail .Invoke { error: err }
+    }
+}
+
+priv fn Client.save_peers_if_any(c: Client, move items: Vec<PeerHash>) {
+    if !items.is_empty() {
+        send_command_best_effort(c.tx, .SavePeers { items: move items })
+    }
+}
+
+priv fn Client.save_update_state(c: Client, move state: UpdateState) {
+    send_command_best_effort(c.tx, .SaveUpdateState { state: move state })
+}
+
+priv fn Client.ingest_peers(mut c: Client, users: [blueblood.tl.User], chats: [blueblood.tl.Chat]) {
+    let changed = c.peers.ingest_users(users)
+    let chat_changed = c.peers.ingest_chats(chats)
+    for h in chat_changed {
+        changed.push(h)
+    }
+    c.save_peers_if_any(move changed)
+}
+
+priv fn Client.ingest_updates_peers(mut c: Client, updates: blueblood.tl.Updates) {
+    match updates {
+        .UpdatesData(d) => c.ingest_peers(d.users, d.chats)
+        .UpdatesCombined(d) => c.ingest_peers(d.users, d.chats)
+        _ => {}
+    }
+}
+
+priv fn user_id_of(u: blueblood.tl.User) -> i64 {
+    match u {
+        .UserData(d) => d.id
+        .UserEmpty(e) => e.id
+    }
+}
+
+priv fn migrate_dc_of(err: ClientError) -> Option<i32> {
+    match err {
+        .Invoke { error: .Rpc { error: .PhoneMigrate { dc } } } => .Some(dc.to_i32())
+        .Invoke { error: .Rpc { error: .NetworkMigrate { dc } } } => .Some(dc)
+        .Invoke { error: .Rpc { error: .UserMigrate { dc } } } => .Some(dc)
+        _ => .None
+    }
+}
+
+priv fn Client.invoke_with_home_migrate(mut c: Client, replay: Replay, body: [u8]) -> Vec<u8> fails { ClientError } {
+    let target: Target = .Home
+    for hop in 0..=MAX_MIGRATE_HOPS {
+        let res = try c.invoke_bytes(target, replay, body.to_vec())
+        match move res {
+            .Ok(raw) => return raw
+            .Err(err) => {
+                if migrate_dc_of(err) is .Some(next_dc) {
+                    if hop == MAX_MIGRATE_HOPS {
+                        fail err
+                    }
+                    c.set_home(next_dc, 0)?
+                    target = .Dc { id: next_dc }
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+    fail .InvalidState { detail: "exceeded DC migration hops" }
+}
+
+// ----------------------------------------------------------------------------
+// Auth flows
+// ----------------------------------------------------------------------------
+
+priv fn default_code_settings() -> blueblood.tl.CodeSettings {
+    blueblood.tl.CodeSettings {
+        allow_flashcall: false,
+        current_number: false,
+        allow_app_hash: false,
+        allow_missed_call: false,
+        allow_firebase: false,
+        unknown_number: false,
+        logout_tokens: .None,
+        token: .None,
+        app_sandbox: .None,
+    }
+}
+
+/// Requests a login code (`auth.sendCode`), transparently handling `PhoneMigrate`/`NetworkMigrate`
+/// via `Command.SetHome` and retrying on the target DC.
+pub fn Client.request_login_code(mut c: Client, phone: str) -> LoginToken fails { ClientError } {
+    let req = blueblood.tl.AuthSendCode {
+        phone_number: phone.clone(),
+        api_id: c.config.api_id,
+        api_hash: c.config.api_hash.clone(),
+        settings: default_code_settings(),
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.AuthSendCode.encode(req, mut out) }?
+    let raw = c.invoke_with_home_migrate(.Once, body)?
+    let sent = decode_tl_body(raw) { mut cur, b => try blueblood.tl.AuthSendCode.decode_result(mut cur, b) }?
+    match sent {
+        .AuthSentCodeData(d) => LoginToken { phone: phone.clone(), phone_code_hash: d.phone_code_hash }
+        .AuthSentCodePaymentRequired(p) => LoginToken { phone: phone.clone(), phone_code_hash: p.phone_code_hash }
+        .AuthSentCodeSuccess(_) => fail .InvalidState { detail: "auth.sendCode returned AuthSentCodeSuccess" }
+    }
+}
+
+/// Completes phone-code sign-in (`auth.signIn`).
+/// Returns `.PasswordRequired` on `SESSION_PASSWORD_NEEDED`, `.SignUpRequired` on
+/// `AuthAuthorizationSignUpRequired`, and calls `Command.SetHome` + ingests user peer on `.Authorized`.
+pub fn Client.sign_in(mut c: Client, token: LoginToken, code: str) -> SignInOutcome fails { ClientError } {
+    let req = blueblood.tl.AuthSignIn {
+        phone_number: token.phone.clone(),
+        phone_code_hash: token.phone_code_hash.clone(),
+        phone_code: .Some(code.clone()),
+        email_verification: .None,
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.AuthSignIn.encode(req, mut out) }?
+    let res = try c.invoke_bytes(.Home, .Once, move body)
+    let raw = match move res {
+        .Ok(b) => b
+        .Err(.Invoke { error: .Rpc { error: .Other { message, .. } } }) if message == "SESSION_PASSWORD_NEEDED" => {
+            return .PasswordRequired
+        }
+        .Err(err) => fail err
+    }
+    let auth = decode_tl_body(raw) { mut cur, b => try blueblood.tl.AuthSignIn.decode_result(mut cur, b) }?
+    match auth {
+        .AuthAuthorizationSignUpRequired(_) => .SignUpRequired { phone_code_hash: token.phone_code_hash.clone() }
+        .AuthAuthorizationData(a) => {
+            let uid = user_id_of(a.user)
+            c.set_home(c.home_dc, uid)?
+            c.ingest_peers([a.user], [])
+            .Authorized { user_id: uid }
+        }
+    }
+}
+
+/// Solves SRP on the caller's task. Retry a stale SRP ID once with a fresh challenge.
+pub fn Client.check_password(mut c: Client, password: [u8]) -> i64 needs { LibCrypto, std.sys.Random } fails { ClientError } {
+    for attempt in 0..2 {
+        let get_pw_body = encode_tl_body { mut out =>
+            try blueblood.tl.AccountGetPassword.encode(blueblood.tl.AccountGetPassword {}, mut out)
+        }?
+        let pw_raw = c.invoke_bytes(.Home, .Safe, move get_pw_body)?
+        let account = decode_tl_body(pw_raw) { mut cur, b =>
+            try blueblood.tl.AccountGetPassword.decode_result(mut cur, b)
+        }?
+        let proof = srp_proof_for_account(account, password) catch { e => fail .Srp { error: e } }
+        let check_req = blueblood.tl.AuthCheckPassword {
+            password: .InputCheckPasswordSRPData(blueblood.tl.InputCheckPasswordSRPData {
+                srp_id: proof.srp_id,
+                A: proof.a,
+                M1: proof.m1.to_vec(),
+            }),
+        }
+        let check_body = encode_tl_body { mut out => try blueblood.tl.AuthCheckPassword.encode(check_req, mut out) }?
+        let res = try c.invoke_bytes(.Home, .Once, move check_body)
+        match move res {
+            .Ok(raw) => {
+                let auth = decode_tl_body(raw) { mut cur, b =>
+                    try blueblood.tl.AuthCheckPassword.decode_result(mut cur, b)
+                }?
+                match auth {
+                    .AuthAuthorizationData(a) => {
+                        let uid = user_id_of(a.user)
+                        c.set_home(c.home_dc, uid)?
+                        c.ingest_peers([a.user], [])
+                        return uid
+                    }
+                    .AuthAuthorizationSignUpRequired(_) => {
+                        fail .InvalidState { detail: "auth.checkPassword returned SignUpRequired" }
+                    }
+                }
+            }
+            .Err(.Invoke { error: .Rpc { error: .Other { message, .. } } }) if message == "SRP_ID_INVALID" && attempt == 0 => {
+                // Re-fetch account.getPassword on next iteration; never reuse srp_id.
+            }
+            .Err(err) => fail err
+        }
+    }
+    fail .InvalidState { detail: "SRP_ID_INVALID persisted after retry" }
+}
+
+/// Signs in as a bot (`auth.importBotAuthorization`), handling DC migration and committing `Command.SetHome`.
+pub fn Client.bot_sign_in(mut c: Client, bot_token: str) -> i64 fails { ClientError } {
+    let req = blueblood.tl.AuthImportBotAuthorization {
+        flags: 0,
+        api_id: c.config.api_id,
+        api_hash: c.config.api_hash.clone(),
+        bot_auth_token: bot_token.clone(),
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.AuthImportBotAuthorization.encode(req, mut out) }?
+    let raw = c.invoke_with_home_migrate(.Once, body)?
+    let auth = decode_tl_body(raw) { mut cur, b =>
+        try blueblood.tl.AuthImportBotAuthorization.decode_result(mut cur, b)
+    }?
+    match auth {
+        .AuthAuthorizationData(a) => {
+            let uid = user_id_of(a.user)
+            c.set_home(c.home_dc, uid)?
+            c.ingest_peers([a.user], [])
+            uid
+        }
+        .AuthAuthorizationSignUpRequired(_) => {
+            fail .InvalidState { detail: "auth.importBotAuthorization returned SignUpRequired" }
+        }
+    }
+}
+
+/// Logs out via `Command.LogOut`. The pool drops every key, and both sides forget the account's
+/// peers and update state.
+pub fn Client.log_out(mut c: Client) fails { ClientError } {
+    let replies = std.sync.Channel.new<Result<(), InvokeError>>(1)
+    defer std.sync.Channel.release(move replies)
+    send_command(c.tx, .LogOut { reply: replies.sink() })?
+    let ans = replies.recv() catch { std.sync.ChannelClosed {} => fail .Invoke { error: .Closed } }
+    match ans {
+        .Ok(_) => {
+            c.user_id = 0
+            c.peers.clear()
+            c.updates.reset()
+        }
+        .Err(err) => fail .Invoke { error: err }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Core / Users / Contacts
+// ----------------------------------------------------------------------------
+
+/// Fetches `help.getConfig` and forwards usable `dc_options` to the pool via `Command.UpdateEndpoints`.
+pub fn Client.get_config(mut c: Client) -> blueblood.tl.Config fails { ClientError } {
+    let body = encode_tl_body { mut out => try blueblood.tl.HelpGetConfig.encode(blueblood.tl.HelpGetConfig {}, mut out) }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let cfg = decode_tl_body(raw) { mut cur, b => try blueblood.tl.HelpGetConfig.decode_result(mut cur, b) }?
+    if cfg.this_dc != 0 {
+        c.home_dc = cfg.this_dc
+    }
+    let endpoints: Vec<DcEndpoint> = []
+    collect_endpoints(cfg, mut endpoints)
+    if !endpoints.is_empty() {
+        send_command_best_effort(c.tx, .UpdateEndpoints { endpoints: move endpoints })
+    }
+    cfg
+}
+
+/// Fetches `help.getNearestDc`.
+pub fn Client.get_nearest_dc(mut c: Client) -> blueblood.tl.NearestDc fails { ClientError } {
+    let body = encode_tl_body { mut out =>
+        try blueblood.tl.HelpGetNearestDc.encode(blueblood.tl.HelpGetNearestDc {}, mut out)
+    }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let ndc = decode_tl_body(raw) { mut cur, b => try blueblood.tl.HelpGetNearestDc.decode_result(mut cur, b) }?
+    if c.home_dc == 0 && ndc.this_dc != 0 {
+        c.home_dc = ndc.this_dc
+    }
+    ndc
+}
+
+/// Fetches the current signed-in user via `users.getUsers([inputUserSelf])` and ingests the peer.
+pub fn Client.get_me(mut c: Client) -> blueblood.tl.User fails { ClientError } {
+    let req = blueblood.tl.UsersGetUsers {
+        id: [.InputUserSelf(blueblood.tl.InputUserSelf {})],
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.UsersGetUsers.encode(req, mut out) }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let users = decode_tl_body(raw) { mut cur, b => try blueblood.tl.UsersGetUsers.decode_result(mut cur, b) }?
+    c.ingest_peers(users, [])
+    if users.is_empty() {
+        fail .InvalidState { detail: "users.getUsers returned empty list" }
+    }
+    users[0].clone()
+}
+
+/// Resolves a `@username` or bare `username` via `contacts.resolveUsername` and ingests all returned peers.
+pub fn Client.resolve_username(mut c: Client, username: str) -> blueblood.tl.ContactsResolvedPeer fails { ClientError } {
+    let clean = if username.starts_with("@") { username[1..username.len()].clone() } else { username.clone() }
+    let req = blueblood.tl.ContactsResolveUsername {
+        username: clean,
+        referer: .None,
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.ContactsResolveUsername.encode(req, mut out) }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let resolved = decode_tl_body(raw) { mut cur, b =>
+        try blueblood.tl.ContactsResolveUsername.decode_result(mut cur, b)
+    }?
+    c.ingest_peers(resolved.users, resolved.chats)
+    resolved
+}
+
+// ----------------------------------------------------------------------------
+// Dialogs & Messages pagination
+// ----------------------------------------------------------------------------
+
+/// Paginated iterator over `messages.getDialogs` maintaining the full
+/// `(offset_date, offset_id, offset_peer)` tuple.
+pub struct DialogIter {
+    priv limit: Option<u64>
+    priv yielded: u64
+    /// How many of `yielded` were pinned. Only the first page has any, and later counts omit them.
+    priv pinned: u64 = 0
+    priv page_size: i32
+    priv offset_date: i32
+    priv offset_id: i32
+    priv offset_key: Option<PeerKey> = .None
+    priv done: bool
+    priv buf: Vec<blueblood.tl.Dialog>
+}
+
+pub fn Client.iter_dialogs(c: Client, limit: Option<u64>) -> DialogIter {
+    DialogIter {
+        limit: limit,
+        yielded: 0,
+        page_size: DEFAULT_PAGE_LIMIT,
+        offset_date: 0,
+        offset_id: 0,
+        done: false,
+        buf: [],
+    }
+}
+
+priv fn message_id_of(msg: blueblood.tl.Message) -> i32 {
+    match msg {
+        .MessageData(m) => m.id
+        .MessageService(m) => m.id
+        .MessageEmpty(m) => m.id
+    }
+}
+
+priv fn message_date_of(msg: blueblood.tl.Message) -> i32 {
+    match msg {
+        .MessageData(m) => m.date
+        .MessageService(m) => m.date
+        .MessageEmpty(_) => 0
+    }
+}
+
+priv fn message_peer_key_of(msg: blueblood.tl.Message) -> Option<PeerKey> {
+    match msg {
+        .MessageData(m) => .Some(peer_to_key(m.peer_id))
+        .MessageService(m) => .Some(peer_to_key(m.peer_id))
+        .MessageEmpty(m) => if m.peer_id is .Some(p) { .Some(peer_to_key(p)) } else { .None }
+    }
+}
+
+priv fn find_dialog_message_date(messages: [blueblood.tl.Message], peer: PeerKey, msg_id: i32) -> i32 {
+    for m in messages {
+        if message_id_of(m) == msg_id && message_peer_key_of(m) == .Some(peer) {
+            return message_date_of(m)
+        }
+    }
+    for m in messages {
+        if message_id_of(m) == msg_id {
+            return message_date_of(m)
+        }
+    }
+    0
+}
+
+priv fn push_dialogs_reversed(mut dst: Vec<blueblood.tl.Dialog>, move src: Vec<blueblood.tl.Dialog>) {
+    let i = src.len()
+    while i > 0 {
+        i -= 1
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn push_messages_reversed(mut dst: Vec<blueblood.tl.Message>, move src: Vec<blueblood.tl.Message>) {
+    let i = src.len()
+    while i > 0 {
+        i -= 1
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn compute_page_limit(limit: Option<u64>, yielded: u64, page_size: i32) -> i32 {
+    if limit is .Some(lim) {
+        if yielded >= lim { return 0 }
+        let rem = lim - yielded
+        let cap = page_size.to_u64()
+        std.num.min(rem, cap).to_i32()
+    } else {
+        page_size
+    }
+}
+
+/// Moves the cursor past this page. Returns `false` once nothing is left to fetch.
+priv fn DialogIter.advance(mut it: DialogIter, dialogs: [blueblood.tl.Dialog], messages: [blueblood.tl.Message], count: i32) -> bool {
+    if (it.yielded - it.pinned + dialogs.len()).to_i64() >= count.to_i64() { return false }
+    if it.offset_key.is_none() {
+        for d in dialogs {
+            let pinned = match d {
+                .DialogData(x) => x.pinned
+                .DialogFolder(x) => x.pinned
+                .DialogCommunity(x) => x.pinned
+            }
+            if pinned { it.pinned += 1 }
+        }
+    }
+    let i = dialogs.len()
+    while i > 0 {
+        i -= 1
+        let (key, id) = match dialogs[i] {
+            .DialogData(d) => (peer_to_key(d.peer), d.top_message)
+            .DialogFolder(d) => (peer_to_key(d.peer), d.top_message)
+            .DialogCommunity(_) => continue
+        }
+        let date = find_dialog_message_date(messages, key, id)
+        if date == it.offset_date && id == it.offset_id && it.offset_key == .Some(key) { return false }
+        it.offset_date = date
+        it.offset_id = id
+        it.offset_key = .Some(key)
+        return true
+    }
+    false
+}
+
+/// Fetches the next dialog, requesting a new `messages.getDialogs` page when needed. Fails with
+/// `MissingPeer` when the next page starts at a peer whose access hash is unknown.
+pub fn DialogIter.next(mut it: DialogIter, mut c: Client) -> Option<blueblood.tl.Dialog> fails { ClientError } {
+    if it.limit is .Some(lim) {
+        if it.yielded >= lim {
+            return .None
+        }
+    }
+    while it.buf.is_empty() {
+        if it.done {
+            return .None
+        }
+        let req_limit = compute_page_limit(it.limit, it.yielded, it.page_size)
+        if req_limit <= 0 {
+            it.done = true
+            return .None
+        }
+        let offset_peer: blueblood.tl.InputPeer = if it.offset_key is .Some(key) { c.peers.input_peer(key)? }
+            else { .InputPeerEmpty(blueblood.tl.InputPeerEmpty {}) }
+        let req = blueblood.tl.MessagesGetDialogs {
+            exclude_pinned: it.offset_key.is_some(),
+            folder_id: .None,
+            offset_date: it.offset_date,
+            offset_id: it.offset_id,
+            offset_peer: Box.new(offset_peer),
+            limit: req_limit,
+            hash: 0,
+        }
+        let body = encode_tl_body { mut out => try blueblood.tl.MessagesGetDialogs.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let page = decode_tl_body(raw) { mut cur, b => try blueblood.tl.MessagesGetDialogs.decode_result(mut cur, b) }?
+        match move page {
+            .MessagesDialogsNotModified(_) => {
+                it.done = true
+            }
+            .MessagesDialogsData(d) => {
+                c.ingest_peers(d.users, d.chats)
+                it.done = true
+                push_dialogs_reversed(mut it.buf, move d.dialogs)
+            }
+            .MessagesDialogsSlice(s) => {
+                c.ingest_peers(s.users, s.chats)
+                it.done = !it.advance(s.dialogs, s.messages, s.count)
+                push_dialogs_reversed(mut it.buf, move s.dialogs)
+            }
+        }
+    }
+    let item = it.buf.pop() catch { NotFound {} => return .None }
+    it.yielded += 1
+    .Some(move item)
+}
+
+/// Paginated iterator over `messages.getHistory` advancing `offset_id` and ingesting peers.
+pub struct MessageIter {
+    priv peer: PeerKey
+    priv limit: Option<u64>
+    priv yielded: u64
+    priv page_size: i32
+    priv offset_id: i32
+    priv done: bool
+    priv buf: Vec<blueblood.tl.Message>
+}
+
+pub fn Client.iter_messages(c: Client, peer: PeerKey, limit: Option<u64>) -> MessageIter {
+    MessageIter {
+        peer: peer,
+        limit: limit,
+        yielded: 0,
+        page_size: DEFAULT_PAGE_LIMIT,
+        offset_id: 0,
+        done: false,
+        buf: [],
+    }
+}
+
+/// Fetches the next message in reverse-chronological history order.
+pub fn MessageIter.next(mut it: MessageIter, mut c: Client) -> Option<blueblood.tl.Message> fails { ClientError } {
+    if it.limit is .Some(lim) {
+        if it.yielded >= lim {
+            return .None
+        }
+    }
+    while it.buf.is_empty() {
+        if it.done {
+            return .None
+        }
+        let req_limit = compute_page_limit(it.limit, it.yielded, it.page_size)
+        if req_limit <= 0 {
+            it.done = true
+            return .None
+        }
+        let input_peer = c.peers.input_peer(it.peer)?
+        let req = blueblood.tl.MessagesGetHistory {
+            peer: Box.new(input_peer),
+            offset_id: it.offset_id,
+            offset_date: 0,
+            add_offset: 0,
+            limit: req_limit,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        }
+        let body = encode_tl_body { mut out => try blueblood.tl.MessagesGetHistory.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let page = decode_tl_body(raw) { mut cur, b => try blueblood.tl.MessagesGetHistory.decode_result(mut cur, b) }?
+        match move page {
+            .MessagesMessagesNotModified(_) => {
+                it.done = true
+            }
+            .MessagesMessagesData(d) => {
+                c.ingest_peers(d.users, d.chats)
+                it.done = true
+                push_messages_reversed(mut it.buf, move d.messages)
+            }
+            .MessagesMessagesSlice(s) => {
+                c.ingest_peers(s.users, s.chats)
+                if s.messages.is_empty() {
+                    it.done = true
+                } else {
+                    let last_id = message_id_of(s.messages[s.messages.len() - 1])
+                    if last_id == it.offset_id {
+                        it.done = true
+                    } else {
+                        it.offset_id = last_id
+                    }
+                    push_messages_reversed(mut it.buf, move s.messages)
+                }
+            }
+            .MessagesChannelMessages(m) => {
+                c.ingest_peers(m.users, m.chats)
+                if it.peer.kind == .Channel && m.pts > 0 && c.updates.channel_pts(it.peer.id).is_none() {
+                    c.updates.set_channel_pts(it.peer.id, m.pts)
+                }
+                if m.messages.is_empty() {
+                    it.done = true
+                } else {
+                    let last_id = message_id_of(m.messages[m.messages.len() - 1])
+                    if last_id == it.offset_id {
+                        it.done = true
+                    } else {
+                        it.offset_id = last_id
+                    }
+                    push_messages_reversed(mut it.buf, move m.messages)
+                }
+            }
+        }
+    }
+    let item = it.buf.pop() catch { NotFound {} => return .None }
+    it.yielded += 1
+    .Some(move item)
+}
+
+// ----------------------------------------------------------------------------
+// Message actions
+// ----------------------------------------------------------------------------
+
+/// Sends a text message using a caller-supplied 64-bit `random_id`, preserving it across retries (`Replay.Safe`).
+pub fn Client.send_message_with_random_id(
+    mut c: Client,
+    peer: PeerKey,
+    text: str,
+    random_id: i64,
+) -> blueblood.tl.Updates fails { ClientError } {
+    let input_peer = c.peers.input_peer(peer)?
+    let req = blueblood.tl.MessagesSendMessage {
+        no_webpage: false,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: Box.new(input_peer),
+        reply_to: .None,
+        message: text.clone(),
+        random_id: random_id,
+        reply_markup: .None,
+        entities: .None,
+        schedule_date: .None,
+        schedule_repeat_period: .None,
+        send_as: .None,
+        quick_reply_shortcut: .None,
+        effect: .None,
+        allow_paid_stars: .None,
+        suggested_post: .None,
+        rich_message: .None,
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.MessagesSendMessage.encode(req, mut out) }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let updates = decode_tl_body(raw) { mut cur, b =>
+        try blueblood.tl.MessagesSendMessage.decode_result(mut cur, b)
+    }?
+    c.track_reply(updates)
+    updates
+}
+
+priv fn Client.track_reply(mut c: Client, updates: blueblood.tl.Updates) {
+    c.ingest_updates_peers(updates)
+    if c.updates.is_initialized() { let _ = c.updates.apply_updates(updates.clone()) }
+}
+
+/// Sends a text message. Generates a 64-bit `random_id` ONCE via `std.sys.Random`
+/// and preserves it across retries (`Replay.Safe`).
+pub fn Client.send_message(
+    mut c: Client,
+    peer: PeerKey,
+    text: str,
+) -> blueblood.tl.Updates needs { std.sys.Random } fails { ClientError } {
+    let rid = random_i64()?
+    c.send_message_with_random_id(peer, text, rid)?
+}
+
+/// Edits an existing message (`messages.editMessage`, idempotent `Replay.Safe`).
+pub fn Client.edit_message(mut c: Client, peer: PeerKey, msg_id: i32, text: str) -> blueblood.tl.Updates fails { ClientError } {
+    let input_peer = c.peers.input_peer(peer)?
+    let req = blueblood.tl.MessagesEditMessage {
+        no_webpage: false,
+        invert_media: false,
+        peer: Box.new(input_peer),
+        id: msg_id,
+        message: .Some(text.clone()),
+        media: .None,
+        reply_markup: .None,
+        entities: .None,
+        schedule_date: .None,
+        schedule_repeat_period: .None,
+        quick_reply_shortcut_id: .None,
+        rich_message: .None,
+    }
+    let body = encode_tl_body { mut out => try blueblood.tl.MessagesEditMessage.encode(req, mut out) }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let updates = decode_tl_body(raw) { mut cur, b =>
+        try blueblood.tl.MessagesEditMessage.decode_result(mut cur, b)
+    }?
+    c.track_reply(updates)
+    updates
+}
+
+/// Deletes messages by ID, auto-routing `PeerKind.Channel` to `channels.deleteMessages`
+/// and users/basic chats to `messages.deleteMessages`. Returns `pts_count` from `AffectedMessages`.
+pub fn Client.delete_messages(mut c: Client, peer: PeerKey, ids: Vec<i32>, revoke: bool) -> i32 fails { ClientError } {
+    if peer.kind == .Channel {
+        let ch = c.peers.input_channel(peer.id)?
+        let req = blueblood.tl.ChannelsDeleteMessages { channel: ch, id: ids.clone() }
+        let body = encode_tl_body { mut out => try blueblood.tl.ChannelsDeleteMessages.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let affected = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.ChannelsDeleteMessages.decode_result(mut cur, b)
+        }?
+        affected.pts_count
+    } else {
+        let req = blueblood.tl.MessagesDeleteMessages { revoke: revoke, id: ids.clone() }
+        let body = encode_tl_body { mut out => try blueblood.tl.MessagesDeleteMessages.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let affected = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.MessagesDeleteMessages.decode_result(mut cur, b)
+        }?
+        affected.pts_count
+    }
+}
+
+/// Marks history as read up to `max_id`, auto-routing `channels.readHistory` vs `messages.readHistory`.
+pub fn Client.read_history(mut c: Client, peer: PeerKey, max_id: i32) fails { ClientError } {
+    if peer.kind == .Channel {
+        let ch = c.peers.input_channel(peer.id)?
+        let req = blueblood.tl.ChannelsReadHistory { channel: ch, max_id: max_id }
+        let body = encode_tl_body { mut out => try blueblood.tl.ChannelsReadHistory.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let _ = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.ChannelsReadHistory.decode_result(mut cur, b)
+        }?
+    } else {
+        let input_peer = c.peers.input_peer(peer)?
+        let req = blueblood.tl.MessagesReadHistory { peer: Box.new(input_peer), max_id: max_id }
+        let body = encode_tl_body { mut out => try blueblood.tl.MessagesReadHistory.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let _ = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.MessagesReadHistory.decode_result(mut cur, b)
+        }?
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Updates lifecycle: init_updates, catch_up, catch_up_channel, process_notice
+// ----------------------------------------------------------------------------
+
+/// Acknowledge all updates handled so far. Only acknowledged cursors survive a restart.
+pub fn Client.ack_updates(mut c: Client) {
+    if !c.updates.is_initialized() { return }
+    let checkpoint = c.updates.commit_checkpoint()
+    c.save_update_state(move checkpoint)
+}
+
+/// Establish a durable initial baseline. Refreshing a live tracker still requires acknowledgement.
+pub fn Client.init_updates(mut c: Client) -> UpdateState fails { ClientError } {
+    let body = encode_tl_body { mut out =>
+        try blueblood.tl.UpdatesGetState.encode(blueblood.tl.UpdatesGetState {}, mut out)
+    }?
+    let raw = c.invoke_bytes(.Home, .Safe, move body)?
+    let st = decode_tl_body(raw) { mut cur, b => try blueblood.tl.UpdatesGetState.decode_result(mut cur, b) }?
+    let first = !c.updates.is_initialized()
+    c.updates.set_state(st)
+    if first && c.updates.is_initialized() { c.save_update_state(c.updates.commit_common()) }
+    c.updates.state()
+}
+
+/// Recover all common pages as one delivery, rolling back on any failed request or decode. Then
+/// recover what channels it can.
+pub fn Client.catch_up(mut c: Client) -> Vec<blueblood.tl.Update> fails { ClientError } {
+    if !c.updates.is_initialized() {
+        let _ = c.init_updates()?
+        return []
+    }
+    let before = c.updates.clone()
+    errdefer { c.updates = move before }
+    let collected: Vec<blueblood.tl.Update> = []
+    for _ in 0..MAX_CATCH_UP_ROUNDS {
+        let st = c.updates.state()
+        let req = blueblood.tl.UpdatesGetDifference {
+            pts: st.pts,
+            pts_limit: .None,
+            pts_total_limit: .None,
+            date: st.date,
+            qts: st.qts,
+            qts_limit: .None,
+        }
+        let body = encode_tl_body { mut out => try blueblood.tl.UpdatesGetDifference.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let diff = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.UpdatesGetDifference.decode_result(mut cur, b)
+        }?
+        match diff {
+            .UpdatesDifferenceData(d) => c.ingest_peers(d.users, d.chats)
+            .UpdatesDifferenceSlice(s) => c.ingest_peers(s.users, s.chats)
+            _ => {}
+        }
+        match move c.updates.apply_difference(move diff) {
+            .Done { updates, .. } => {
+                for u in move updates { collected.push(move u) }
+                return c.drain_channel_gaps(move collected)
+            }
+            .More { updates, .. } => {
+                for u in move updates { collected.push(move u) }
+            }
+            .TooLong { .. } => {
+                let _ = c.init_updates()?
+                return c.drain_channel_gaps(move collected)
+            }
+        }
+    }
+    fail .InvalidState { detail: "updates.getDifference exceeded the page limit" }
+}
+
+/// Whether the server will never answer for this channel. A 401 is about the account instead.
+priv fn channel_refused(err: ClientError) -> bool {
+    err is .Invoke { error: .Rpc { error: .Other { code: 400 | 403 | 404 | 406, .. } } }
+}
+
+/// One channel's failure costs neither the common updates nor the other channels. A gap that may
+/// still be recovered stays queued for the next notice.
+priv fn Client.drain_channel_gaps(mut c: Client, move collected: Vec<blueblood.tl.Update>) -> Vec<blueblood.tl.Update> {
+    for gap in channels_snapshot(c.updates.channel_gaps) {
+        let updates = c.catch_up_channel(gap.channel_id) catch { e => {
+            // Without an access hash the cursor stays behind, so the next update finds this gap again.
+            if e is .MissingPeer { .. } { let _ = c.updates.channel_gaps.remove(gap.channel_id) }
+            else if channel_refused(e) { c.updates.drop_channel(gap.channel_id) }
+            continue
+        } }
+        for u in move updates { collected.push(move u) }
+    }
+    collected
+}
+
+/// Publish the channel cursor only after the final page.
+pub fn Client.catch_up_channel(mut c: Client, channel_id: i64) -> Vec<blueblood.tl.Update> fails { ClientError } {
+    let before = c.updates.clone()
+    errdefer { c.updates = move before }
+    let channel = c.peers.input_channel(channel_id)?
+    let collected: Vec<blueblood.tl.Update> = []
+    for _ in 0..MAX_CATCH_UP_ROUNDS {
+        let hint = c.updates.channel_gaps.get_cloned(channel_id) ?? 1
+        let cur_pts = c.updates.channel_pts(channel_id) ?? std.num.max(hint, 1)
+        let req = blueblood.tl.UpdatesGetChannelDifference {
+            force: false,
+            channel: channel.clone(),
+            filter: .ChannelMessagesFilterEmpty(blueblood.tl.ChannelMessagesFilterEmpty {}),
+            pts: cur_pts,
+            limit: DEFAULT_PAGE_LIMIT,
+        }
+        let body = encode_tl_body { mut out => try blueblood.tl.UpdatesGetChannelDifference.encode(req, mut out) }?
+        let raw = c.invoke_bytes(.Home, .Safe, move body)?
+        let diff = decode_tl_body(raw) { mut cur, b =>
+            try blueblood.tl.UpdatesGetChannelDifference.decode_result(mut cur, b)
+        }?
+        match diff {
+            .UpdatesChannelDifferenceData(d) => c.ingest_peers(d.users, d.chats)
+            .UpdatesChannelDifferenceTooLong(tl) => c.ingest_peers(tl.users, tl.chats)
+            .UpdatesChannelDifferenceEmpty(_) => {}
+        }
+        match move c.updates.apply_channel_difference(channel_id, move diff) {
+            .Done { updates, .. } => {
+                for u in move updates { collected.push(move u) }
+                return collected
+            }
+            .More { updates, .. } => {
+                for u in move updates { collected.push(move u) }
+            }
+            .TooLong { updates, is_final, .. } => {
+                for u in move updates { collected.push(move u) }
+                if is_final { return collected }
+            }
+        }
+    }
+    fail .InvalidState { detail: "updates.getChannelDifference exceeded the page limit" }
+}
+
+/// Processes one `UpdateNotice` from the pool. Undecodable payloads are treated as a gap
+/// (triggering `catch_up`) and never as a fatal error. After a failure the gap stays recorded, so
+/// the next notice retries it.
+pub fn Client.process_notice(mut c: Client, notice: UpdateNotice) -> Vec<blueblood.tl.Update> fails { ClientError } {
+    match notice {
+        .NewSession { dc_id } if dc_id != c.home_dc => []
+        .Lagged { .. } | .NewSession { .. } => {
+            let _ = c.updates.mark_common_gap()
+            c.catch_up()?
+        }
+        .Message { update } => {
+            let .Ok(decoded) = try decode_tl_updates(update.view().body) else {
+                let _ = c.updates.on_decode_error()
+                return c.catch_up()?
+            }
+            c.ingest_updates_peers(decoded)
+            match move c.updates.apply_updates(move decoded) {
+                .Deliver { updates, .. } => c.drain_channel_gaps(move updates)
+                .Duplicate | .NeedChannelDifference { .. } => c.drain_channel_gaps([])
+                .NeedDifference { .. } => c.catch_up()?
+            }
+        }
+    }
+}

@@ -1,0 +1,442 @@
+namespace blueblood
+
+// Format: "BBSS" | epoch LE32 | ct_len LE32 | nonce[12] | AES-256-GCM(payload)[ct_len] | tag[16].
+// Authenticates the 12-byte header plus the 32-byte configured trust tag as GCM associated data.
+// Keep the first 8 bytes ("BBSS" + epoch LE32) stable so older readers always refuse newer epochs.
+pub const SESSION_EPOCH: u32 = 1
+priv const STORE_MAGIC: u32 = 0x5353_4242
+priv const STORE_NONCE: u64 = 12
+priv const STORE_TAG: u64 = 16
+priv const STORE_PREFIX: u64 = 8
+priv const STORE_HEADER: u64 = 12
+
+// Payload limits, enforced before encoding and again while decoding. All integers are little-endian.
+priv const STORE_MAX_PAYLOAD: u64 = 64 * 1024 * 1024
+priv const STORE_MAX_DCS: u64 = 256
+priv const STORE_MAX_ENDPOINTS: u64 = 1024
+priv const STORE_MAX_PEERS: u64 = 1024 * 1024
+priv const STORE_MAX_CHANNELS: u64 = 256 * 1024
+priv const STORE_MAX_IP: u64 = 255
+priv const STORE_AUTH_KEY: u64 = 256
+/// home_dc, user_id, DC count, peer count, update-state flag.
+priv const STORE_FIXED: u64 = 4 + 8 + 4 + 4 + 1
+/// dc_id, salt, clock offset, auth key, endpoint count.
+priv const STORE_DC: u64 = 4 + 8 + 8 + STORE_AUTH_KEY + 4
+/// dc_id, port, flags, ip length, before the ip itself.
+priv const STORE_ENDPOINT: u64 = 4 + 2 + 1 + 1
+/// kind, id, access_hash, min.
+priv const STORE_PEER: u64 = 1 + 8 + 8 + 1
+/// pts, qts, date, seq, channel count.
+priv const STORE_UPDATES: u64 = 4 * 4 + 4
+/// channel_id, pts.
+priv const STORE_CHANNEL: u64 = 8 + 4
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StoreError {
+    NewerSchema { found: u32, supported: u32 },
+    InvalidRecord,
+    AuthenticationFailed,
+    EncryptionFailed,
+    /// Another `OpenStore`, here or in another process, holds this path.
+    Locked,
+    /// The snapshot has a malformed key or exceeds a storage limit. Nothing was written.
+    InvalidSnapshot,
+}
+
+// ----------------------------------------------------------------------------
+// Records
+// ----------------------------------------------------------------------------
+
+/// Bind a store to the environment and the set of trusted server keys. Fingerprints
+/// are sorted as unsigned integers, deduplicated, and encoded little-endian.
+pub fn trust_tag(test_mode: bool, server_keys: [RsaPublicKey]) -> [u8; 32] needs { LibCrypto } fails { CryptoError } {
+    let fingerprints: Vec<u64> = []
+    if server_keys.is_empty() {
+        let dc = if test_mode { 10001i32 } else { 1i32 }
+        let keys = RsaPublicKey.for_dc(dc) catch { _ => fail .Backend }
+        for key in keys { fingerprints.push(key.fingerprint) }
+    } else {
+        for key in server_keys { fingerprints.push(key.fingerprint) }
+    }
+    fingerprints.sort()
+    let input = std.bytes.Bytes.new()
+    input.push_str("blueblood-trust-v1")
+    input.push_byte(if test_mode { 1u8 } else { 0u8 })
+    for i in 0..fingerprints.len() {
+        if i == 0 || fingerprints[i] != fingerprints[i - 1] { input.push_u64_le(fingerprints[i]) }
+    }
+    let tag: [u8; 32] = [0; 32]
+    sha256_into(input.view_of(), mut tag)?
+    tag
+}
+
+priv fn store_aad(header: [u8], trust: [u8; 32]) -> std.bytes.Bytes {
+    let aad = std.bytes.Bytes.new()
+    aad.push_bytes(header)
+    aad.push_bytes(trust)
+    aad
+}
+
+/// Reads and authenticates the record at `path` into `plain`.
+priv fn read_record(path: str, key: [u8], trust: [u8; 32], mut plain: std.bytes.Bytes)
+    needs { std.sys.Fs, LibCrypto } fails { std.sys.IoError, StoreError, CryptoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < STORE_PREFIX { fail .InvalidRecord }
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, STORE_PREFIX)?
+    if read_u32_le(prefix, 0) != STORE_MAGIC { fail .InvalidRecord }
+    let epoch = read_u32_le(prefix, 4)
+    if epoch > SESSION_EPOCH { fail .NewerSchema { found: epoch, supported: SESSION_EPOCH } }
+    if epoch != SESSION_EPOCH { fail .InvalidRecord }
+    let sealed = STORE_HEADER + STORE_NONCE
+    if stat.len <= sealed + STORE_TAG || stat.len > sealed + STORE_MAX_PAYLOAD + STORE_TAG { fail .InvalidRecord }
+    let len = stat.len - sealed - STORE_TAG
+    let record = std.sys.Fs.read_exact_at(fd, 0, stat.len)?
+    if read_u32_le(record, 8).to_u64() != len { fail .InvalidRecord }
+    plain.zeroize()
+    plain.reserve(len)
+    plain.resize(len, 0)
+    let aad = store_aad(record[0..STORE_HEADER], trust)
+    gcm_open(key, record[STORE_HEADER..sealed], aad.view_of(), record[sealed..], mut plain.slice_mut(0, len)) catch {
+        CryptoError.MessageKeyMismatch => fail .AuthenticationFailed
+        _ => ?
+    }
+}
+
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        file.write_all(bytes)?
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+/// Seals `snap` over `path`. The caller holds the lock.
+priv fn write_snapshot(path: str, key: [u8], trust: [u8; 32], snap: SessionSnapshot)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError } {
+    let len = snapshot_size(snap)?
+    // Refuse to overwrite a future epoch, a corrupt file, or another key's record.
+    let old = std.bytes.Bytes.new()
+    defer old.zeroize()
+    let _existed = try {
+        read_record(path, key, trust, mut old)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => ?
+    }
+
+    // Sized exactly, so growth never frees an unwiped copy of the keys.
+    let plain = std.bytes.Bytes.with_capacity(len)
+    defer plain.zeroize()
+    encode_snapshot(snap, mut plain)
+    if plain.len() != len { fail .EncryptionFailed }
+
+    let nonce = std.sys.Random.bytes(STORE_NONCE)?
+    if nonce.len() != STORE_NONCE { fail .EncryptionFailed }
+    let sealed = STORE_HEADER + STORE_NONCE
+    let out = std.bytes.Bytes.with_capacity(sealed + len + STORE_TAG)
+    out.push_u32_le(STORE_MAGIC)
+    out.push_u32_le(SESSION_EPOCH)
+    out.push_u32_le(len.to_u32())
+    let aad = store_aad(out.view_of(), trust)
+    out.push_bytes(nonce)
+    out.resize(sealed + len + STORE_TAG, 0)
+    gcm_seal(key, nonce, aad.view_of(), plain.view_of(), mut out.slice_mut(sealed, sealed + len + STORE_TAG))?
+    write_private(path, out.view_of())?
+}
+
+priv fn read_snapshot(path: str, key: [u8], trust: [u8; 32]) -> SessionSnapshot
+    needs { std.sys.Fs, LibCrypto } fails { std.sys.IoError, StoreError, CryptoError } {
+    let plain = std.bytes.Bytes.new()
+    defer plain.zeroize()
+    read_record(path, key, trust, mut plain)?
+    decode_snapshot(plain.view_of())?
+}
+
+// ----------------------------------------------------------------------------
+// Payload codec
+// ----------------------------------------------------------------------------
+
+priv fn within(n: u64, max: u64) -> u64 fails { StoreError } {
+    if n > max { fail .InvalidSnapshot }
+    n
+}
+
+/// Checks every limit and returns the exact payload length.
+priv fn snapshot_size(s: SessionSnapshot) -> u64 fails { StoreError } {
+    let size = STORE_FIXED + within(s.dcs.len(), STORE_MAX_DCS)? * STORE_DC
+    for d in s.dcs {
+        if d.auth_key.expose_bytes().len() != STORE_AUTH_KEY { fail .InvalidSnapshot }
+        within(d.endpoints.len(), STORE_MAX_ENDPOINTS)?
+        for e in d.endpoints { size += STORE_ENDPOINT + within(e.ip.len(), STORE_MAX_IP)? }
+    }
+    size += within(s.peers.len(), STORE_MAX_PEERS)? * STORE_PEER
+    if s.updates is .Some(u) { size += STORE_UPDATES + within(u.channels.len(), STORE_MAX_CHANNELS)? * STORE_CHANNEL }
+    within(size, STORE_MAX_PAYLOAD)?
+}
+
+priv fn encode_snapshot(s: SessionSnapshot, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.home_dc.to_u32())
+    out.push_u64_le(s.user_id.to_u64())
+    out.push_u32_le(s.dcs.len().to_u32())
+    for d in s.dcs {
+        out.push_u32_le(d.dc_id.to_u32())
+        out.push_u64_le(d.salt.to_u64())
+        out.push_u64_le(d.clock_offset_ns.to_u64())
+        out.push_bytes(d.auth_key.expose_bytes())
+        out.push_u32_le(d.endpoints.len().to_u32())
+        for e in d.endpoints {
+            out.push_u32_le(e.dc_id.to_u32())
+            out.push_u16_le(e.port)
+            let flags: u8 = 0
+            if e.is_v6 { flags |= 1 }
+            if e.media_only { flags |= 2 }
+            if e.tcpo_only { flags |= 4 }
+            out.push_byte(flags)
+            out.push_byte(e.ip.len().to_u8())
+            out.push_str(e.ip)
+        }
+    }
+    out.push_u32_le(s.peers.len().to_u32())
+    for p in s.peers {
+        out.push_byte(match p.key.kind {
+            .User => 0
+            .Chat => 1
+            .Channel => 2
+        })
+        out.push_u64_le(p.key.id.to_u64())
+        out.push_u64_le(p.access_hash.to_u64())
+        out.push_byte(if p.min { 1 } else { 0 })
+    }
+    let .Some(u) = s.updates else {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(1)
+    out.push_u32_le(u.pts.to_u32())
+    out.push_u32_le(u.qts.to_u32())
+    out.push_u32_le(u.date.to_u32())
+    out.push_u32_le(u.seq.to_u32())
+    out.push_u32_le(u.channels.len().to_u32())
+    for c in u.channels {
+        out.push_u64_le(c.channel_id.to_u64())
+        out.push_u32_le(c.pts.to_u32())
+    }
+}
+
+/// Advances `at` over the next `n` bytes and returns where they start.
+priv fn take(b: [u8], mut at: u64, n: u64) -> u64 fails { StoreError } {
+    if n > b.len() - at { fail .InvalidRecord }
+    let start = at
+    at += n
+    start
+}
+
+/// Reads a count and refuses one that its items, at least `each` bytes long, can't fill.
+priv fn take_count(b: [u8], mut at: u64, max: u64, each: u64) -> u64 fails { StoreError } {
+    let n = read_u32_le(b, take(b, mut at, 4)?).to_u64()
+    if n > max || n * each > b.len() - at { fail .InvalidRecord }
+    n
+}
+
+priv fn take_bits(b: [u8], mut at: u64, max: u8) -> u8 fails { StoreError } {
+    let x = b[take(b, mut at, 1)?]
+    if x > max { fail .InvalidRecord }
+    x
+}
+
+priv fn take_dc(b: [u8], mut at: u64) -> StoredDc fails { StoreError } {
+    let fixed = take(b, mut at, STORE_DC - 4)?
+    let count = take_count(b, mut at, STORE_MAX_ENDPOINTS, STORE_ENDPOINT)?
+    let endpoints = Vec.with_capacity<DcEndpoint>(count)
+    for _ in 0..count {
+        let e = take(b, mut at, 6)?
+        let flags = take_bits(b, mut at, 7)?
+        let ip_len = b[take(b, mut at, 1)?].to_u64()
+        let ip = take(b, mut at, ip_len)?
+        endpoints.push(DcEndpoint {
+            dc_id: read_i32_le(b, e),
+            ip: std.bytes.to_str(b[ip..ip + ip_len]) catch { _ => fail .InvalidRecord },
+            port: b[e + 4].to_u16() | (b[e + 5].to_u16() << 8),
+            is_v6: flags & 1 != 0,
+            media_only: flags & 2 != 0,
+            tcpo_only: flags & 4 != 0,
+        })
+    }
+    StoredDc {
+        dc_id: read_i32_le(b, fixed),
+        endpoints: move endpoints,
+        auth_key: std.crypto.Secret.new(b[fixed + 20..fixed + 20 + STORE_AUTH_KEY].to_vec()),
+        salt: read_i64_le(b, fixed + 4),
+        clock_offset_ns: read_i64_le(b, fixed + 12),
+    }
+}
+
+priv fn decode_snapshot(b: [u8]) -> SessionSnapshot fails { StoreError } {
+    let at: u64 = 0
+    let head = take(b, mut at, 12)?
+    let s = SessionSnapshot {
+        home_dc: read_i32_le(b, head), user_id: read_i64_le(b, head + 4),
+        dcs: Vec.new_linear<StoredDc>(), peers: [], updates: .None,
+    }
+    errdefer SessionSnapshot.close(move s)
+    for _ in 0..take_count(b, mut at, STORE_MAX_DCS, STORE_DC)? { s.dcs.push_linear(take_dc(b, mut at)?) }
+    let peers = take_count(b, mut at, STORE_MAX_PEERS, STORE_PEER)?
+    s.peers.reserve(peers)
+    for _ in 0..peers {
+        let kind: PeerKind = match take_bits(b, mut at, 2)? {
+            0 => .User
+            1 => .Chat
+            _ => .Channel
+        }
+        let p = take(b, mut at, 16)?
+        let min = take_bits(b, mut at, 1)? == 1
+        s.peers.push(PeerHash { key: PeerKey { kind: kind, id: read_i64_le(b, p) }, access_hash: read_i64_le(b, p + 8), min: min })
+    }
+    if take_bits(b, mut at, 1)? == 1 {
+        let u = take(b, mut at, 16)?
+        let count = take_count(b, mut at, STORE_MAX_CHANNELS, STORE_CHANNEL)?
+        let channels = Vec.with_capacity<ChannelPts>(count)
+        for _ in 0..count {
+            let c = take(b, mut at, STORE_CHANNEL)?
+            channels.push(ChannelPts { channel_id: read_i64_le(b, c), pts: read_i32_le(b, c + 8) })
+        }
+        s.updates = .Some(UpdateState {
+            pts: read_i32_le(b, u), qts: read_i32_le(b, u + 4), date: read_i32_le(b, u + 8), seq: read_i32_le(b, u + 12),
+            channels: move channels,
+        })
+    }
+    if at != b.len() { fail .InvalidRecord }
+    s
+}
+
+// ----------------------------------------------------------------------------
+// The pool's store
+// ----------------------------------------------------------------------------
+
+/// Holds the path's lock until `close`, so two clients can't share one auth key and get it
+/// revoked with `AUTH_KEY_DUPLICATED`.
+pub linear struct OpenStore {
+    priv path: str
+    priv key: std.crypto.Secret<[u8; 32]>
+    priv trust: [u8; 32]
+    priv lock: std.sys.Fs.Lock
+}
+
+/// Loads the session at `path`, or an empty one when there is no file. Fails `Locked` at once
+/// when another store holds the path. The wrapping `key` belongs to the caller: never persist it
+/// beside the record.
+pub fn OpenStore.open(path: str, key: [u8; 32], trust: [u8; 32]) -> (OpenStore, SessionSnapshot)
+    needs { std.sys.Fs, LibCrypto } fails { std.sys.IoError, StoreError, CryptoError } {
+    // `lock_path` would wait as long as the other client runs.
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .Locked }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let snap = try { read_snapshot(path, key, trust)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => SessionSnapshot.empty()
+        _ => ?
+    }
+    let wrapping = key
+    (OpenStore { path: path.clone(), trust: trust, key: std.crypto.Secret.from_mut(mut wrapping), lock: move lock }, move snap)
+}
+
+/// Durably replaces the record. Refuses to replace a newer epoch, a corrupt record, or one sealed
+/// with another key or trust tag. Make one call at a time: with two, the older snapshot could land
+/// last.
+pub fn OpenStore.save_snapshot(s: OpenStore, snap: SessionSnapshot)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError } {
+    write_snapshot(s.path, s.key.expose_bytes(), s.trust, snap)?
+}
+
+pub fn OpenStore.close(move s: OpenStore) needs { std.sys.Fs } {
+    let OpenStore { key, lock, .. } = move s
+    std.crypto.Secret.wipe(move key)
+    std.sys.Fs.Lock.release(move lock)
+}
+
+// ----------------------------------------------------------------------------
+// One-shot, single-session access
+// ----------------------------------------------------------------------------
+
+pub struct SessionStore {
+    pub path: str
+}
+
+/// Stores `session` as the home DC, bound to Telegram's production keys. Use `save_with_trust`
+/// (or `OpenStore`) for test-DC or custom-key sessions. Other DCs, peers and update state survive,
+/// unless the record belongs to another user. Fails `Locked` while an `OpenStore` holds the path.
+pub fn SessionStore.save(store: SessionStore, key: [u8; 32], dc_id: i32, user_id: i64, session: EncryptedMtp)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError } {
+    store.save_with_trust(key, trust_tag(false, [])?, dc_id, user_id, session)?
+}
+
+/// Like `save`, bound to an explicit `trust_tag`.
+pub fn SessionStore.save_with_trust(
+    store: SessionStore,
+    key: [u8; 32],
+    trust: [u8; 32],
+    dc_id: i32,
+    user_id: i64,
+    session: EncryptedMtp,
+)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError } {
+    let (open, snap) = OpenStore.open(store.path, key, trust)?
+    defer OpenStore.close(move open)
+    defer SessionSnapshot.close(move snap)
+    if snap.user_id != 0 && snap.user_id != user_id {
+        std.mem.replace(mut snap.dcs, Vec.new_linear<StoredDc>()).drain_with { move d => StoredDc.close(move d) }
+        snap.peers = []
+        snap.updates = .None
+    }
+    let rc: i32 = 0
+    let auth_key = std.crypto.Secret.init_with(Vec.filled<u8>(STORE_AUTH_KEY, 0)) { mut v =>
+        rc = LibCrypto.store_key_bytes(session.auth_key.raw, mut v)
+    }
+    let slot: Option<u64> = .None
+    for i in 0..snap.dcs.len() { if snap.dcs[i].dc_id == dc_id { slot = .Some(i) } }
+    let i = slot ?? snap.dcs.len()
+    if i == snap.dcs.len() {
+        snap.dcs.push_linear(StoredDc { dc_id: dc_id, endpoints: [], auth_key: move auth_key, salt: 0, clock_offset_ns: 0 })
+    } else {
+        std.crypto.Secret.wipe(std.mem.replace(mut snap.dcs[i].auth_key, move auth_key))
+    }
+    check_status(rc)?
+    snap.dcs[i].salt = session.salt
+    snap.dcs[i].clock_offset_ns = session.clock_offset_ns
+    snap.home_dc = dc_id
+    snap.user_id = user_id
+    open.save_snapshot(snap)?
+}
+
+/// Restarts the home DC with a fresh session ID and counters, bound to Telegram's production keys.
+/// Use `load_with_trust` (or `OpenStore`) for test-DC or custom-key sessions. Pending RPCs never
+/// survive a restart.
+pub fn SessionStore.load(store: SessionStore, key: [u8; 32]) -> (i32, i64, EncryptedMtp)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError, SessionError } {
+    store.load_with_trust(key, trust_tag(false, [])?)?
+}
+
+/// Like `load`, bound to an explicit `trust_tag`.
+pub fn SessionStore.load_with_trust(store: SessionStore, key: [u8; 32], trust: [u8; 32]) -> (i32, i64, EncryptedMtp)
+    needs { std.sys.Fs, std.sys.Random, LibCrypto }
+    fails { std.sys.IoError, std.os.Errno, StoreError, CryptoError, SessionError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(store.path)? else { fail .Locked }
+    defer std.sys.Fs.Lock.release(move lock)
+    let snap = read_snapshot(store.path, key, trust)?
+    defer SessionSnapshot.close(move snap)
+    for d in snap.dcs {
+        if d.dc_id == snap.home_dc {
+            let session = EncryptedMtp.new(AuthKey.from_bytes(d.auth_key.expose_bytes())?, d.salt)?
+            session.clock_offset_ns = d.clock_offset_ns
+            return (snap.home_dc, snap.user_id, move session)
+        }
+    }
+    fail .InvalidRecord
+}

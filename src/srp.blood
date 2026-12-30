@@ -1,0 +1,64 @@
+namespace blueblood
+
+priv const SRP_SECRET_BYTES: u64 = 256
+priv const SRP_MAX_DRAWS: u64 = 16
+/// `bb_srp_answer` asks for another `a`.
+priv const SRP_RETRY: i32 = -13
+
+/// Runs `attempt` on a fresh secret `a` until it stops asking for another, and wipes each draw.
+priv fn srp_draw(attempt: [u8] -> i32 from { attempt }) -> i32 needs { std.sys.Random } fails { SrpError } {
+    for _ in 0..SRP_MAX_DRAWS {
+        let drawn = std.sys.Random.bytes(SRP_SECRET_BYTES) catch { _ => fail .Entropy }
+        let a = std.crypto.Secret.new(move drawn)
+        // A backend never answers 0, so 0 marks a short draw.
+        let rc: i32 = a.with_bytes { b => if b.len() == SRP_SECRET_BYTES { attempt(b) } else { 0 } }
+        std.crypto.Secret.wipe(move a)
+        if rc == 0 { fail .Entropy }
+        if rc != SRP_RETRY { return rc }
+    }
+    fail .Entropy
+}
+
+/// Answers an `account.getPassword` SRP challenge. The hash work takes tens of
+/// milliseconds, so run it on the caller's task, never on the pool.
+pub fn compute_srp(
+    password: [u8],
+    srp_id: i64,
+    srp_b: [u8],
+    salt1: [u8],
+    salt2: [u8],
+    g: i32,
+    p: [u8],
+) -> SrpProof needs { LibCrypto, std.sys.Random } fails { SrpError } {
+    let a_pub = Vec.filled<u8>(256, 0)
+    let m1: [u8; 32] = [0; 32]
+    let rc = srp_draw({ a => LibCrypto.srp_answer(p, g.to_u32(), srp_b, salt1, salt2, password, a, mut a_pub, mut m1) })?
+    match rc {
+        1 => ()
+        -1 => fail .Crypto { error: .InvalidLength }
+        -10 => fail .Dh { error: .UnsafePrime }
+        -11 => fail .Dh { error: .BadGenerator }
+        -12 => fail .Dh { error: .PublicValueOutOfRange }
+        _ => fail .Crypto { error: .Backend }
+    }
+    SrpProof { srp_id: srp_id, a: move a_pub, m1: m1 }
+}
+
+/// Answers the challenge in `pw`, ready for `auth.checkPassword`. Each `srp_id` works once, so
+/// call `account.getPassword` again before a retry.
+pub fn srp_proof_for_account(pw: blueblood.tl.AccountPassword, password: [u8]) -> SrpProof
+    needs { LibCrypto, std.sys.Random } fails { SrpError } {
+    if !pw.has_password { fail .InvalidPasswordState }
+    let .Some(kdf) = pw.current_algo else { fail .InvalidPasswordState }
+    let .PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow(algo) = kdf else { fail .UnsupportedAlgo }
+    let .Some(srp_id) = pw.srp_id else { fail .InvalidPasswordState }
+    let .Some(srp_b) = pw.srp_B else { fail .InvalidPasswordState }
+    compute_srp(password, srp_id, srp_b, algo.salt1, algo.salt2, algo.g, algo.p)?
+}
+
+/// Lowercase hex MD5 for `InputFile.md5_checksum`. Not for security.
+pub fn md5_hex(data: [u8]) -> str needs { LibCrypto } fails { CryptoError } {
+    let digest: [u8; 16] = [0; 16]
+    md5_into(data, mut digest)?
+    std.enc.hex_str(digest)
+}

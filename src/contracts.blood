@@ -1,0 +1,310 @@
+namespace blueblood
+
+// ============================================================================
+// Shared client contracts: configuration, persisted session, pool commands
+// ============================================================================
+
+/// The schema layer in `src/layer233.blood`, sent in `invokeWithLayer`.
+pub const TL_LAYER: i32 = 233
+pub const DEFAULT_INIT_DEVICE: str = "Blueblood"
+
+/// One `dcOption` from `help.getConfig`, or a built-in bootstrap address.
+@derive(std.Eq, std.Show)
+pub struct DcEndpoint {
+    pub dc_id: i32
+    pub ip: str
+    pub port: u16
+    pub is_v6: bool
+    pub media_only: bool
+    pub tcpo_only: bool
+}
+
+/// Not `Show`: `api_hash` and `store_key` must not reach a log.
+pub struct ClientConfig {
+    pub api_id: i32
+    pub api_hash: str
+    pub device_model: str = DEFAULT_INIT_DEVICE
+    pub system_version: str
+    pub app_version: str
+    pub system_lang_code: str = "en"
+    /// Telegram reserves named packs for its own apps. Leave it empty.
+    pub lang_pack: str = ""
+    pub lang_code: str = "en"
+    pub transport: TransportKind
+    pub obfuscated: bool
+    pub test_mode: bool = false
+    /// Longer `FLOOD_WAIT`s are returned to the caller instead of retried.
+    pub flood_sleep_threshold_s: u32 = 60
+    /// Set both `store_path` and `store_key` to persist the session, or neither.
+    pub store_path: Option<str> = .None
+    /// Wraps the session record. Never persist it beside `store_path`.
+    pub store_key: Option<[u8; 32]> = .None
+    /// Where to find each DC before `help.getConfig` answers. The first one that isn't media-only
+    /// is home until a saved session says otherwise.
+    pub dc_endpoints: Vec<DcEndpoint>
+    /// The only RSA keys a DC may use in the key exchange. Leave it empty to trust Telegram's
+    /// published key for each DC. Anyone holding a key listed here can impersonate Telegram.
+    pub server_keys: Vec<RsaPublicKey> = []
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PeerKind {
+    User,
+    Chat,
+    Channel,
+}
+
+/// The server picks these IDs, so this has no `Hash`: index them with `std.SecureMap`.
+@derive(Copy, std.Eq, std.Show)
+pub struct PeerKey {
+    pub kind: PeerKind
+    pub id: i64
+}
+
+impl std.SipHash for PeerKey {
+    fn sip_hash(x: PeerKey, key: std.crypto.SipKey) -> u64 {
+        let raw: [u8; 9] = [0; 9]
+        raw[0] = match x.kind {
+            .User => 0
+            .Chat => 1
+            .Channel => 2
+        }
+        let id = x.id.to_u64()
+        for i in 0..8 { raw[i + 1] = ((id >> (8 * i)) & 0xff).to_u8() }
+        key.hash13(raw)
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PeerHash {
+    pub key: PeerKey
+    pub access_hash: i64
+    /// From a `min` constructor. It must never replace a full hash.
+    pub min: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ChannelPts {
+    pub channel_id: i64
+    pub pts: i32
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateState {
+    pub pts: i32
+    pub qts: i32
+    pub date: i32
+    pub seq: i32
+    pub channels: Vec<ChannelPts>
+}
+
+/// Linear, so the permanent key can be neither cloned nor dropped without a wipe.
+pub linear struct StoredDc {
+    pub dc_id: i32
+    pub endpoints: Vec<DcEndpoint>
+    /// Exactly 256 bytes.
+    pub auth_key: std.crypto.Secret<Vec<u8>>
+    pub salt: i64
+    pub clock_offset_ns: i64
+}
+
+pub fn StoredDc.close(move d: StoredDc) {
+    let StoredDc { auth_key, .. } = move d
+    std.crypto.Secret.wipe(move auth_key)
+}
+
+/// Everything that survives a restart. Build `dcs` with `Vec.new_linear<StoredDc>()`.
+pub linear struct SessionSnapshot {
+    pub home_dc: i32
+    /// 0 when nobody is signed in.
+    pub user_id: i64
+    pub dcs: Vec<StoredDc>
+    pub peers: Vec<PeerHash>
+    /// `.None` until the first `updates.getState`.
+    pub updates: Option<UpdateState>
+}
+
+/// Nobody signed in, no keys and no home DC.
+pub fn SessionSnapshot.empty() -> SessionSnapshot {
+    SessionSnapshot { home_dc: 0, user_id: 0, dcs: Vec.new_linear<StoredDc>(), peers: [], updates: .None }
+}
+
+pub fn SessionSnapshot.close(move s: SessionSnapshot) {
+    let SessionSnapshot { dcs, .. } = move s
+    dcs.drain_with { move d => StoredDc.close(move d) }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Target {
+    Home,
+    Dc { id: i32 },
+    Media { id: i32 },
+}
+
+/// What to do when a connection drops before the reply arrives. A resend gets a
+/// new `msg_id`, so the server can't recognise a duplicate.
+@derive(Copy, std.Eq, std.Show)
+pub enum Replay {
+    /// Running it twice is harmless.
+    Safe,
+    /// Fail with `Dropped` instead of resending.
+    Once,
+}
+
+@derive(std.Eq, std.Show)
+pub enum InvokeError {
+    Rpc { error: RpcError },
+    /// `sent` means the server may have run the request.
+    Dropped { sent: bool },
+    AuthRequired,
+    Transport,
+    Protocol,
+    Timeout,
+    Closed,
+}
+
+/// One serialized request. Whoever holds it owes `reply` exactly one answer.
+/// The pool never waits, so callers must back `reply` with a channel of capacity one.
+pub linear struct Job {
+    pub target: Target
+    pub replay: Replay
+    pub body: Vec<u8>
+    pub reply: std.sync.Sink<Result<Vec<u8>, InvokeError>>
+}
+
+/// Answers without blocking. A caller that already left is ignored.
+priv fn refuse<T: std.Portable>(move reply: std.sync.Sink<Result<T, InvokeError>>, move err: InvokeError) {
+    let _ = reply.try_send(.Err(move err))
+    std.sync.Sink.release(move reply)
+}
+
+pub fn Job.cancel_with(move j: Job, move err: InvokeError) {
+    let Job { reply, .. } = move j
+    refuse(move reply, move err)
+}
+
+/// A raw `Updates` object. The consumer decodes it, off the pool task.
+@derive(std.Eq, std.Show)
+pub struct RawUpdate {
+    pub dc_id: i32
+    pub body: Vec<u8>
+}
+
+@derive(std.Eq, std.Show)
+pub enum UpdateNotice {
+    Message { update: Box<RawUpdate> },
+    /// The channel was full and updates were lost. Fetch the difference.
+    Lagged { dc_id: i32 },
+    /// The server lost its session state. Fetch the difference.
+    NewSession { dc_id: i32 },
+}
+
+pub linear enum Command {
+    Invoke { job: Job },
+    SetHome { dc_id: i32, user_id: i64, reply: std.sync.Sink<Result<(), InvokeError>> },
+    UpdateEndpoints { endpoints: Vec<DcEndpoint> },
+    SavePeers { items: Vec<PeerHash> },
+    SaveUpdateState { state: UpdateState },
+    ExportAuth { dc_id: i32, reply: std.sync.Sink<Result<(), InvokeError>> },
+    LogOut { reply: std.sync.Sink<Result<(), InvokeError>> },
+    Shutdown,
+}
+
+/// Refuses a command that will not run. Drain a closing queue through this so no caller hangs.
+pub fn Command.cancel_with(move c: Command, move err: InvokeError) {
+    match move c {
+        .Invoke { job } => Job.cancel_with(move job, move err)
+        .SetHome { reply, .. } => refuse(move reply, move err)
+        .ExportAuth { reply, .. } => refuse(move reply, move err)
+        .LogOut { reply } => refuse(move reply, move err)
+        .UpdateEndpoints { .. } | .SavePeers { .. } | .SaveUpdateState { .. } | .Shutdown => {}
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SrpError {
+    UnsupportedAlgo,
+    InvalidPasswordState,
+    Dh { error: DhError },
+    Crypto { error: CryptoError },
+    Entropy,
+}
+
+/// The fields of `inputCheckPasswordSRP`.
+@derive(std.Eq, std.Show)
+pub struct SrpProof {
+    pub srp_id: i64
+    pub a: Vec<u8>
+    pub m1: [u8; 32]
+}
+
+test "commands cross a channel and every unserved caller is answered" {
+    let replies = std.sync.Channel.new<Result<Vec<u8>, InvokeError>>(1)
+    defer std.sync.Channel.release(move replies)
+    let done = std.sync.Channel.new<Result<(), InvokeError>>(3)
+    defer std.sync.Channel.release(move done)
+    let commands = std.sync.Channel.new<Command>(0)
+    let accepted: u64 = 0
+    let queue: Vec<Command> = Vec.new_linear<Command>()
+    queue.push_linear(.Invoke { job: Job { target: .Media { id: 4 }, replay: .Once, body: [1, 2, 3, 4], reply: replies.sink() } })
+    queue.push_linear(.SetHome { dc_id: 2, user_id: 777, reply: done.sink() })
+    queue.push_linear(.ExportAuth { dc_id: 4, reply: done.sink() })
+    queue.push_linear(.LogOut { reply: done.sink() })
+    queue.push_linear(.SavePeers { items: [PeerHash { key: PeerKey { kind: .Channel, id: 9 }, access_hash: -1, min: true }] })
+    queue.push_linear(.Shutdown)
+    queue.drain_with { move c =>
+        match move commands.try_send(move c) {
+            .Ok(_) => { accepted += 1 }
+            .Err(.Full { item }) => Command.cancel_with(move item, .Closed)
+            .Err(.Closed { item }) => Command.cancel_with(move item, .Closed)
+        }
+    }
+    assert accepted == 6
+    std.sync.Channel.close(commands)
+    std.sync.Channel.close_drain(move commands) { move c => Command.cancel_with(move c, .Dropped { sent: false }) }
+
+    let refused: Result<Vec<u8>, InvokeError> = replies.recv()?
+    assert refused == .Err(.Dropped { sent: false })
+    for _ in 0..3 { assert done.recv()? == .Err(.Dropped { sent: false }) }
+    // The senders were released too, so a caller waiting for more sees the end.
+    assert (try replies.recv()) is .Err(_)
+    assert (try done.recv()) is .Err(_)
+}
+
+test "update notices cross a channel intact" {
+    let notices = std.sync.Channel.new<UpdateNotice>(3)
+    defer std.sync.Channel.release(move notices)
+    let sent: Vec<UpdateNotice> = [
+        .Message { update: Box.new(RawUpdate { dc_id: 2, body: [5, 6, 7, 8] }) },
+        .Lagged { dc_id: 2 },
+        .NewSession { dc_id: 4 },
+    ]
+    for n in sent { assert notices.try_send(n.clone()).is_ok() }
+    for n in sent { assert notices.recv()? == n }
+}
+
+test "a snapshot owns its keys and wipes them on close" {
+    let dcs = Vec.new_linear<StoredDc>()
+    let ids: [i32; 2] = [1, 2]
+    for id in ids {
+        dcs.push_linear(StoredDc {
+            dc_id: id, endpoints: [], auth_key: std.crypto.Secret.new(Vec.filled<u8>(256, 0x5a)),
+            salt: -9, clock_offset_ns: 0,
+        })
+    }
+    let s = SessionSnapshot { home_dc: 2, user_id: 777, dcs: move dcs, peers: [], updates: .None }
+    assert s.dcs.len() == 2 && s.dcs[1].dc_id == 2
+    assert s.dcs[1].auth_key.with_bytes { b => b.len() == 256 && b[255] == 0x5a }
+    SessionSnapshot.close(move s)
+}
+
+test "peer keys of different kinds stay distinct in a SecureMap" {
+    provide { std.sys.Random.Live } {
+        let hashes = std.SecureMap.new<PeerKey, i64>()?
+        let kinds: Vec<PeerKind> = [.User, .Chat, .Channel]
+        let ids: Vec<i64> = [7, -7, 7 + (1i64 << 40)]
+        for k in kinds { for id in ids { hashes.insert(PeerKey { kind: k, id: id }, id) } }
+        assert hashes.len() == 9
+        for k in kinds { for id in ids { assert hashes.get_cloned(PeerKey { kind: k, id: id }) == .Some(id) } }
+    }
+}

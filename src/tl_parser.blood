@@ -1,0 +1,638 @@
+namespace blueblood
+
+// ============================================================================
+// Spec-Accurate Single-Pass Telegram TL Schema Parser & Canonical CRC32
+// Parses `---types---` / `---functions---`, namespaces, explicit `#hex` IDs,
+// canonical TL CRC32 auto-IDs, `flags:#` / `flags2:#`, `flags.N?true`,
+// `flags.N?Type`, `Vector<T>` / `vector<T>`, `{X:Type}`, `!X`, `%Type`.
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TlCategory {
+    Types,
+    Functions,
+}
+
+@derive(std.Eq)
+pub struct TlName {
+    pub ns: Vec<str>
+    pub name: str
+}
+
+pub fn TlName.full_name(n: TlName) -> str {
+    if n.ns.is_empty() {
+        return n.name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    for seg in n.ns {
+        out.push_str(seg)
+        out.push_byte('.')
+    }
+    out.push_str(n.name)
+    out.into_str_lossy()
+}
+
+/// Parsed TL type expression: `int`, `Peer`, `storage.FileType`, `%Type`,
+/// `Vector<InputUser>`, `vector<future_salt>`, `!X`, `X`.
+@derive(std.Eq)
+pub struct TlTypeRef {
+    pub ns: Vec<str>
+    pub name: str
+    pub bare: bool
+    pub generic_ref: bool
+    pub bang: bool
+    pub generic_arg: Option<Box<TlTypeRef>>
+}
+
+pub fn TlTypeRef.full_name(t: TlTypeRef) -> str {
+    if t.ns.is_empty() {
+        return t.name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    for seg in t.ns {
+        out.push_str(seg)
+        out.push_byte('.')
+    }
+    out.push_str(t.name)
+    out.into_str_lossy()
+}
+
+@derive(std.Eq)
+pub enum TlParamKind {
+    Flags,
+    TypeParam,
+    Normal { ty: TlTypeRef },
+    FlagBool { flag_field: str, bit: u8 },
+    FlagOpt { flag_field: str, bit: u8, ty: TlTypeRef },
+}
+
+@derive(std.Eq)
+pub struct TlParam {
+    pub name: str
+    pub kind: TlParamKind
+}
+
+@derive(std.Eq)
+pub struct TlDef {
+    pub category: TlCategory
+    pub name: TlName
+    pub id: u32
+    pub explicit_id: bool
+    pub params: Vec<TlParam>
+    pub result_type: TlTypeRef
+    pub line: u32
+}
+
+@derive(std.Eq, std.Show)
+pub enum TlParseError {
+    Syntax { line: u32, msg: str },
+    InvalidHexId { line: u32, raw: str },
+    UnknownFlagField { line: u32, field: str },
+    InvalidFlagBit { line: u32, bit: u32 },
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn parse_hex_u32(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0 || bytes.len() > 8 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for c in bytes {
+        let d: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u32()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_dec_u32(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0 || bytes.len() > 5 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for c in bytes {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u32 + (c - '0').to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn trim_span(b: [u8], s0: u64, e0: u64) -> (u64, u64) {
+    let s = s0
+    let e = e0
+    while s < e && is_ws(b[s]) {
+        s += 1
+    }
+    while e > s && is_ws(b[e - 1]) {
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn slice_to_str(b: [u8], s: u64, e: u64) -> str {
+    std.text.from_utf8_slice(b[s..e]) catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+priv fn split_dotted_name(b: [u8], s: u64, e: u64) -> TlName {
+    let ns: Vec<str> = []
+    let seg_start = s
+    let i = s
+    while i < e {
+        if b[i] == '.' {
+            ns.push(slice_to_str(b, seg_start, i))
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    TlName { ns: ns, name: slice_to_str(b, seg_start, e) }
+}
+
+priv fn parse_type_ref(
+    b: [u8],
+    s0: u64,
+    e0: u64,
+    generics: [str],
+    line: u32,
+) -> TlTypeRef fails { TlParseError } {
+    let (s, e) = trim_span(b, s0, e0)
+    if s >= e {
+        fail .Syntax { line: line, msg: "empty type reference" }
+    }
+    let bang = false
+    let bare = false
+    if b[s] == '!' {
+        bang = true
+        s += 1
+    } else if b[s] == '%' {
+        bare = true
+        s += 1
+    }
+    if s >= e {
+        fail .Syntax { line: line, msg: "dangling type prefix" }
+    }
+
+    // Check for `<T>` generic argument
+    let lt_pos = e
+    let i = s
+    while i < e {
+        if b[i] == '<' {
+            lt_pos = i
+            break
+        }
+        i += 1
+    }
+
+    let generic_arg: Option<Box<TlTypeRef>> = .None
+    let name_end = lt_pos
+    if lt_pos < e {
+        if b[e - 1] != '>' {
+            fail .Syntax { line: line, msg: "unclosed generic type argument" }
+        }
+        let inner = parse_type_ref(b, lt_pos + 1, e - 1, generics, line)?
+        generic_arg = .Some(Box.new(move inner))
+    } else {
+        // Also support space-separated generic application on RHS like `Vector User`
+        let sp_pos = e
+        let j = s
+        while j < e {
+            if is_ws(b[j]) {
+                sp_pos = j
+                break
+            }
+            j += 1
+        }
+        if sp_pos < e {
+            name_end = sp_pos
+            let inner = parse_type_ref(b, sp_pos + 1, e, generics, line)?
+            generic_arg = .Some(Box.new(move inner))
+        }
+    }
+
+    let nm = split_dotted_name(b, s, name_end)
+    if nm.name.is_empty() {
+        fail .Syntax { line: line, msg: "empty type name" }
+    }
+    if is_lower_ascii(nm.name.byte(0)) {
+        bare = true
+    }
+    let generic_ref = false
+    if nm.ns.is_empty() {
+        for g in generics {
+            if g == nm.name {
+                generic_ref = true
+                break
+            }
+        }
+    }
+    if bang && !generic_ref {
+        fail .Syntax { line: line, msg: "undeclared generic query type" }
+    }
+    TlTypeRef {
+        ns: nm.ns,
+        name: nm.name,
+        bare: bare,
+        generic_ref: generic_ref,
+        bang: bang,
+        generic_arg: generic_arg,
+    }
+}
+
+priv fn write_canon_type(mut out: std.bytes.Bytes, ty: TlTypeRef) {
+    if ty.bang {
+        out.push_byte('!')
+    } else if ty.bare && !is_lower_ascii(ty.name.byte(0)) {
+        out.push_byte('%')
+    }
+    if ty.ns.is_empty() && ty.name == "bytes" {
+        out.push_str("string")
+    } else {
+        for seg in ty.ns {
+            out.push_str(seg)
+            out.push_byte('.')
+        }
+        out.push_str(ty.name)
+    }
+    if ty.generic_arg is .Some(inner) {
+        out.push_byte(' ')
+        write_canon_type(mut out, inner.view())
+    }
+}
+
+/// Computes Telegram's canonical TL CRC32 constructor ID for `def`.
+/// Drops `flags*.N?true`, strips `{}`/`<>` (`<` -> `' '`), preserves `!`, maps type `bytes` -> `string`.
+pub fn canonical_tl_crc32(def: TlDef, mut scratch: std.bytes.Bytes) -> u32 {
+    scratch.clear()
+    for seg in def.name.ns {
+        scratch.push_str(seg)
+        scratch.push_byte('.')
+    }
+    scratch.push_str(def.name.name)
+    for p in def.params {
+        match p.kind {
+            .FlagBool { .. } => ()
+            .TypeParam => {
+                scratch.push_byte(' ')
+                scratch.push_str(p.name)
+                scratch.push_str(":Type")
+            }
+            .Flags => {
+                scratch.push_byte(' ')
+                scratch.push_str(p.name)
+                scratch.push_str(":#")
+            }
+            .Normal { ty } => {
+                scratch.push_byte(' ')
+                scratch.push_str(p.name)
+                scratch.push_byte(':')
+                write_canon_type(mut scratch, ty)
+            }
+            .FlagOpt { flag_field, bit, ty } => {
+                scratch.push_byte(' ')
+                scratch.push_str(p.name)
+                scratch.push_byte(':')
+                scratch.push_str(flag_field)
+                scratch.push_byte('.')
+                scratch.push_u64(bit.to_u64())
+                scratch.push_byte('?')
+                write_canon_type(mut scratch, ty)
+            }
+        }
+    }
+    scratch.push_str(" = ")
+    write_canon_type(mut scratch, def.result_type)
+    std.hash.crc32(scratch.view_of())
+}
+
+/// Structurally detects built-in TL combinators (`int ? = Int;`, `vector ... [ t ]`, `int128 4*[ int ]`).
+priv fn is_builtin_combinator(b: [u8], ls: u64, le: u64) -> bool {
+    let i = ls
+    while i < le {
+        let c = b[i]
+        if c == '[' || c == ']' {
+            return true
+        }
+        // Standalone `?` token (not `flags.N?Type` which is preceded by a digit)
+        if c == '?' {
+            let prev_ws = i == ls || is_ws(b[i - 1])
+            let next_ws = i + 1 == le || is_ws(b[i + 1])
+            if prev_ws && next_ws {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses an entire `.tl` schema file (such as Telegram Layer-233 `api.tl` or `mtproto.tl`) in one pass.
+pub fn parse_tl_schema(content: str) -> Vec<TlDef> fails { TlParseError } {
+    let b: [u8] = content
+    let n = b.len()
+    let defs: Vec<TlDef> = Vec.with_capacity(2048)
+    let crc_scratch = std.bytes.Bytes.with_capacity(256)
+    let category = TlCategory.Types
+    let pos: u64 = 0
+    let line_no: u32 = 0u32
+
+    while pos < n {
+        line_no += 1u32
+        let line_start = pos
+        while pos < n && b[pos] != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n {
+            pos += 1
+        }
+
+        // Strip `//` comment
+        let scan = line_start
+        let eff_end = line_end
+        while scan + 1 < line_end {
+            if b[scan] == '/' && b[scan + 1] == '/' {
+                eff_end = scan
+                break
+            }
+            scan += 1
+        }
+
+        let (ts, te) = trim_span(b, line_start, eff_end)
+        if ts >= te {
+            continue
+        }
+
+        // Section delimiter: `---types---` / `---functions---`
+        if te - ts >= 6 && b[ts] == '-' && b[ts + 1] == '-' && b[ts + 2] == '-' {
+            if te - ts >= 12 && b[ts + 3] == 'f' {
+                category = TlCategory.Functions
+            } else {
+                category = TlCategory.Types
+            }
+            continue
+        }
+
+        // Strip trailing `;`
+        let stmt_end = if b[te - 1] == ';' { te - 1 } else { te }
+        let (ss, se) = trim_span(b, ts, stmt_end)
+        if ss >= se {
+            continue
+        }
+
+        // Split on `=`
+        let eq_pos = se
+        let j = ss
+        while j < se {
+            if b[j] == '=' {
+                eq_pos = j
+                break
+            }
+            j += 1
+        }
+        if eq_pos == se {
+            fail .Syntax { line: line_no, msg: "missing '=' in TL definition" }
+        }
+
+        let (ls, le) = trim_span(b, ss, eq_pos)
+        let (rs, re) = trim_span(b, eq_pos + 1, se)
+        if ls >= le || rs >= re {
+            fail .Syntax { line: line_no, msg: "empty LHS or RHS" }
+        }
+
+        // Structural built-in filter (`int ? = Int;`, `vector ... [ t ]`, `int128 4*[ int ]`, etc.)
+        if is_builtin_combinator(b, ls, le) {
+            continue
+        }
+
+        // First token on LHS: `[ns.]name[#hex]`
+        let tok_end = ls
+        while tok_end < le && !is_ws(b[tok_end]) {
+            tok_end += 1
+        }
+
+        let hash_pos = tok_end
+        let k = ls
+        while k < tok_end {
+            if b[k] == '#' {
+                hash_pos = k
+                break
+            }
+            k += 1
+        }
+
+        let name = split_dotted_name(b, ls, hash_pos)
+        let explicit_id = hash_pos < tok_end
+        let id: u32 = if explicit_id {
+            let .Some(parsed_id) = parse_hex_u32(b[hash_pos + 1..tok_end]) else {
+                fail .InvalidHexId { line: line_no, raw: slice_to_str(b, hash_pos + 1, tok_end) }
+            }
+            parsed_id
+        } else {
+            0u32
+        }
+
+        let generics: Vec<str> = []
+        let flag_fields: Vec<str> = []
+        let params: Vec<TlParam> = Vec.with_capacity(8)
+
+        let p = tok_end
+        while p < le {
+            while p < le && is_ws(b[p]) {
+                p += 1
+            }
+            if p >= le {
+                break
+            }
+            let ps = p
+            if b[p] == '{' {
+                while p < le && b[p] != '}' {
+                    p += 1
+                }
+                if p >= le {
+                    fail .Syntax { line: line_no, msg: "unclosed generic parameter" }
+                }
+                let inner_s = ps + 1
+                let inner_e = p
+                p += 1
+                let colon = inner_e
+                let ci = inner_s
+                while ci < inner_e {
+                    if b[ci] == ':' {
+                        colon = ci
+                        break
+                    }
+                    ci += 1
+                }
+                if colon >= inner_e {
+                    fail .Syntax { line: line_no, msg: "missing ':' in generic parameter" }
+                }
+                if colon == inner_s || slice_to_str(b, colon + 1, inner_e) != "Type" {
+                    fail .Syntax { line: line_no, msg: "expected {X:Type}" }
+                }
+                let gname = slice_to_str(b, inner_s, colon)
+                generics.push(gname.clone())
+                params.push(TlParam { name: gname, kind: .TypeParam })
+                continue
+            }
+
+            while p < le && !is_ws(b[p]) {
+                p += 1
+            }
+            let pe = p
+
+            let colon = pe
+            let ci = ps
+            while ci < pe {
+                if b[ci] == ':' {
+                    colon = ci
+                    break
+                }
+                ci += 1
+            }
+            if colon >= pe {
+                fail .Syntax { line: line_no, msg: "parameter missing ':'" }
+            }
+            let pname = slice_to_str(b, ps, colon)
+            let ts0 = colon + 1
+
+            // `flags:#`
+            if pe - ts0 == 1 && b[ts0] == '#' {
+                flag_fields.push(pname.clone())
+                params.push(TlParam { name: pname, kind: .Flags })
+                continue
+            }
+
+            // Conditional `flag_field.bit?Type`
+            let qpos = pe
+            let qi = ts0
+            while qi < pe {
+                if b[qi] == '?' {
+                    qpos = qi
+                    break
+                }
+                qi += 1
+            }
+            if qpos < pe {
+                let dpos = qpos
+                let di = ts0
+                while di < qpos {
+                    if b[di] == '.' {
+                        dpos = di
+                        break
+                    }
+                    di += 1
+                }
+                if dpos >= qpos {
+                    fail .Syntax { line: line_no, msg: "conditional field missing '.'" }
+                }
+                let ffield = slice_to_str(b, ts0, dpos)
+                let found_ff = for ff in flag_fields {
+                    if ff == ffield {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found_ff {
+                    fail .UnknownFlagField { line: line_no, field: ffield }
+                }
+                let .Some(bit32) = parse_dec_u32(b[dpos + 1..qpos]) else {
+                    fail .InvalidFlagBit { line: line_no, bit: 99u32 }
+                }
+                if bit32 >= 32u32 {
+                    fail .InvalidFlagBit { line: line_no, bit: bit32 }
+                }
+                let ty = parse_type_ref(b, qpos + 1, pe, generics, line_no)?
+                if ty.ns.is_empty() && ty.name == "true" && ty.bare && ty.generic_arg.is_none() {
+                    params.push(TlParam {
+                        name: pname,
+                        kind: .FlagBool { flag_field: ffield, bit: bit32.to_u8() },
+                    })
+                } else {
+                    params.push(TlParam {
+                        name: pname,
+                        kind: .FlagOpt { flag_field: ffield, bit: bit32.to_u8(), ty: ty },
+                    })
+                }
+                continue
+            }
+
+            let ty = parse_type_ref(b, ts0, pe, generics, line_no)?
+            params.push(TlParam { name: pname, kind: .Normal { ty: ty } })
+        }
+
+        let result_type = parse_type_ref(b, rs, re, generics, line_no)?
+        let def = TlDef {
+            category: category,
+            name: name,
+            id: id,
+            explicit_id: explicit_id,
+            params: params,
+            result_type: result_type,
+            line: line_no,
+        }
+        if !explicit_id {
+            def.id = canonical_tl_crc32(def, mut crc_scratch)
+        }
+        defs.push(def)
+    }
+
+    defs
+}
+
+// ============================================================================
+// Parser & Canonical CRC32 Parity Tests
+// ============================================================================
+
+test "tl parser computes exact canonical TL CRC32 across real Telegram constructors" {
+    let sample = """
+// LAYER 233 + MTProto built-in skip + canonical CRC32 parity
+int ? = Int;
+int128 4*[ int ] = Int128;
+int256 8*[ int ] = Int256;
+vector#1cb5c415 {t:Type} # [ t ] = Vector t;
+---types---
+boolFalse#bc799737 = Bool;
+dialog#fc89f7f3 flags:# pinned:flags.2?true unread_mark:flags.3?true view_forum_as_messages:flags.6?true peer:Peer top_message:int read_inbox_max_id:int read_outbox_max_id:int unread_count:int unread_mentions_count:int unread_reactions_count:int unread_poll_votes_count:int notify_settings:PeerNotifySettings pts:flags.0?int draft:flags.1?DraftMessage folder_id:flags.4?int ttl_period:flags.5?int = Dialog;
+future_salts#ae500895 req_msg_id:long now:int salts:vector<future_salt> = FutureSalts;
+resPQ#05162463 nonce:int128 server_nonce:int128 pq:bytes server_public_key_fingerprints:Vector<long> = ResPQ;
+upload.file#096a18d5 type:storage.FileType mtime:int bytes:bytes = upload.File;
+---functions---
+users.getUsers#d91a548 id:Vector<InputUser> = Vector<User>;
+invokeWithLayer#da9b0d0d {X:Type} layer:int query:!X = X;
+"""
+    let defs = parse_tl_schema(sample)?
+    assert defs.len() == 7
+    let scratch = std.bytes.Bytes.with_capacity(256)
+    for d in defs {
+        let computed = canonical_tl_crc32(d, mut scratch)
+        assert computed == d.id
+    }
+    // Verify structured AST for `dialog` and `users.getUsers`
+    assert defs[1].params[0].kind is .Flags
+    assert defs[1].params[1].kind is .FlagBool { bit: 2, .. }
+    assert defs[5].name.full_name() == "users.getUsers"
+    assert defs[5].category == TlCategory.Functions
+    assert defs[6].params[0].kind is .TypeParam
+}
+
+test "tl parser rejects malformed hex IDs, unknown flag fields, and out-of-range flag bits" {
+    assert (try parse_tl_schema("bad#zzzz = X;")) is .Err(.InvalidHexId { .. })
+    assert (try parse_tl_schema("bad#12345678 a:flags9.0?int = X;")) is .Err(.UnknownFlagField { .. })
+    assert (try parse_tl_schema("bad#12345678 flags:# a:flags.32?int = X;")) is .Err(.InvalidFlagBit { .. })
+}

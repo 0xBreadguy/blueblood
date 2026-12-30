@@ -1,0 +1,535 @@
+namespace blueblood
+
+// ============================================================================
+// C-ABI Export Facade (`blueblood_*`)
+// Experimental and unaudited — treat as testing-only until independently reviewed.
+//
+// Build with:
+//   blood build blueblood --opt 3 --lto thin --emit cdylib --emit-header blueblood.h -o libblueblood.so
+//
+// Caller contract:
+//   - Foreign threads must call `blood_thread_enter()` before and
+//     `blood_thread_leave()` after invoking exported functions.
+//   - Mutable slice buffers must not alias other arguments for the duration of a call.
+//   - Do not `dlclose` the shared library while the process is running: statically
+//     linked AWS-LC registers thread-local destructors for its per-thread state.
+//
+// Status convention (non-zero success because Blood cdylib returns 0 on trap):
+//   1 = OK
+//   2 = Telegram asked for a new DH key (blueblood_auth_finish only; see below)
+//   0 = Blood runtime trap (caller should inspect blood_last_trap_code() on same thread)
+//  -1 = Invalid argument / buffer length
+//  -2 = Authentication failure (msg_key mismatch; body zeroed)
+//  -3 = Crypto backend error
+//  -4 = Invalid or freed handle
+//  -5 = Handle busy (concurrent use from another thread)
+//  -6 = Telegram refused the key exchange (start a new one)
+// ============================================================================
+
+const BB_OK: i32 = 1
+const BB_RETRY: i32 = 2
+const BB_E_ARG: i32 = -1
+const BB_E_AUTH: i32 = -2
+const BB_E_CRYPTO: i32 = -3
+const BB_E_HANDLE: i32 = -4
+const BB_E_BUSY: i32 = -5
+const BB_E_SERVER: i32 = -6
+
+priv fn status_of(e: CryptoError) -> i32 {
+    match e {
+        .InvalidLength => BB_E_ARG
+        .AuthKeyMismatch => BB_E_AUTH
+        .MessageKeyMismatch => BB_E_AUTH
+        .Backend => BB_E_CRYPTO
+    }
+}
+
+/// Splits a 63-bit MTProto `pq` semiprime and returns the smaller prime factor, or 0 on failure.
+@export("blueblood_factorize_p")
+pub fn blueblood_factorize_p(pq: u64) -> u64 {
+    match factorize(pq) {
+        .Some((p, _q)) => p
+        .None => 0u64
+    }
+}
+
+/// Computes IEEE CRC32 over `data`.
+@export("blueblood_crc32")
+pub fn blueblood_crc32(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+/// Writes `base^exp mod modulus` (big-endian) into `out`, left-padded with zeros. `modulus` must be
+/// odd and no longer than `out`; `exp` is handled in constant time. This does not validate DH
+/// parameters. On failure `out` is zeroed.
+@export("blueblood_dh_modexp")
+pub fn blueblood_dh_modexp(base: [u8], exp: [u8], modulus: [u8], mut out: [u8]) -> i32 needs { LibCrypto } {
+    try {
+        mod_exp(base, exp, modulus, mut out)?
+        BB_OK
+    } catch {
+        e => status_of(e)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Authorization Key Exchange
+//
+//   h = blueblood_auth_new(dc_id, req, &written)      send req, receive resPQ
+//   blueblood_auth_step(h, resPQ, req, &written)      send req, receive server_DH_params
+//   blueblood_auth_step(h, dh_params, req, &written)  send req, receive dh_gen_ok
+//   blueblood_auth_finish(h, dh_gen, &key, &salt, &time_offset_s)
+//   blueblood_auth_free(h)                            always, on success or failure
+//
+// If finish returns 2, dh_gen is a retry request and the exchange is unchanged. Pass the same
+// dh_gen to blueblood_auth_step, send the req it writes, and call finish on the next answer.
+// After 5 retries step returns -6.
+//
+// Payloads exclude transport framing. A rejected server message ends the exchange: later calls
+// on the handle return -1.
+// ----------------------------------------------------------------------------
+
+/// Every request fits in this many bytes; smaller `req` buffers are refused up front.
+const AUTH_REQUEST_CAP: u64 = 512
+
+priv linear enum AuthHandshake {
+    ResPq(AwaitResPq),
+    DhParams(AwaitDhParams),
+    DhGen(AwaitDhGen),
+    Spent,
+}
+
+priv fn auth_status_of(e: AuthError) -> i32 {
+    match e {
+        .InvalidEnvelope | .Malformed { .. } => BB_E_ARG
+        .ServerError { .. } | .DhParamsFail | .DhGenRetry | .DhGenFail => BB_E_SERVER
+        .Crypto { .. } | .Entropy | .InvalidRsaKey => BB_E_CRYPTO
+        .Dh { error } => if error == DhError.Backend { BB_E_CRYPTO } else { BB_E_AUTH }
+        _ => BB_E_AUTH
+    }
+}
+
+priv fn auth_emit(from: std.bytes.Bytes, mut req: [u8], mut written: u64) {
+    for i in 0..from.len() {
+        req[i] = from.byte(i)
+    }
+    written = from.len()
+}
+
+/// Starts a key exchange with `dc_id` (`+10000` for test servers, negative for media-only) and
+/// writes the first request. Returns a handle, or 0 on failure.
+@export("blueblood_auth_new")
+pub fn blueblood_auth_new(dc_id: i32, mut req: [u8], mut written: u64) -> u64 {
+    written = 0
+    if req.len() < AUTH_REQUEST_CAP {
+        return 0u64
+    }
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        let next_req = std.bytes.Bytes.with_capacity(AUTH_REQUEST_CAP)
+        let started = try {
+            AwaitResPq.start(dc_id, RsaPublicKey.for_dc(dc_id)?, mut next_req)?
+        }
+        match move started {
+            .Ok(s) => match move std.hot.try_box_new_shared<AuthHandshake>(.ResPq(move s)) {
+                .Ok(h) => {
+                    auth_emit(next_req, mut req, mut written)
+                    h
+                }
+                .Err(back) => {
+                    auth_handshake_close(move back)
+                    0u64
+                }
+            }
+            .Err(_) => 0u64
+        }
+    }
+}
+
+priv fn auth_handshake_close(move h: AuthHandshake) needs { LibCrypto } {
+    match move h {
+        .ResPq(_) => ()
+        .DhParams(s) => AwaitDhParams.close(move s)
+        .DhGen(s) => AwaitDhGen.close(move s)
+        .Spent => ()
+    }
+}
+
+/// Feeds `resPQ`, `server_DH_params` or `dh_gen_retry` to the exchange and writes the next request.
+@export("blueblood_auth_step")
+pub fn blueblood_auth_step(handle: u64, packet: [u8], mut req: [u8], mut written: u64) -> i32 {
+    written = 0
+    if req.len() < AUTH_REQUEST_CAP {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        match move std.hot.try_box_claim<AuthHandshake>(handle) {
+            .Claimed(state) => {
+                let next_req = std.bytes.Bytes.with_capacity(AUTH_REQUEST_CAP)
+                let rc: i32 = BB_OK
+                let next: AuthHandshake = match move state {
+                    .ResPq(s) => match move try AwaitResPq.on_res_pq(move s, packet, mut next_req) {
+                        .Ok(n) => .DhParams(move n)
+                        .Err(e) => {
+                            rc = auth_status_of(e)
+                            .Spent
+                        }
+                    }
+                    .DhParams(s) => match move try AwaitDhParams.on_dh_params(move s, packet, mut next_req) {
+                        .Ok(n) => .DhGen(move n)
+                        .Err(e) => {
+                            rc = auth_status_of(e)
+                            .Spent
+                        }
+                    }
+                    .DhGen(s) => if auth_is_dh_gen_retry(packet) {
+                        match move try AwaitDhGen.on_dh_gen(move s, packet) {
+                            .Ok(.Retry { next, packet: retry }) => {
+                                next_req.push_bytes(retry)
+                                .DhGen(move next)
+                            }
+                            // Not reachable: the packet is a retry
+                            .Ok(.Complete { auth_key, .. }) => {
+                                AuthKey.close(move auth_key)
+                                rc = BB_E_ARG
+                                .Spent
+                            }
+                            .Err(e) => {
+                                rc = auth_status_of(e)
+                                .Spent
+                            }
+                        }
+                    } else {
+                        // Wrong call for this packet: leave the exchange as it was
+                        rc = BB_E_ARG
+                        .DhGen(move s)
+                    }
+                    .Spent => {
+                        rc = BB_E_ARG
+                        .Spent
+                    }
+                }
+                std.hot.box_put(handle, move next)
+                auth_emit(next_req, mut req, mut written)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Feeds the final `dh_gen_*` answer to the exchange. On success writes a key handle (release it
+/// with `blueblood_key_free`), the first server salt, and server time minus local time. Returns 2
+/// for `dh_gen_retry`, which has to go to `blueblood_auth_step` instead.
+@export("blueblood_auth_finish")
+pub fn blueblood_auth_finish(handle: u64, packet: [u8], mut key: u64, mut salt: i64, mut time_offset_s: i64) -> i32 {
+    key = 0
+    salt = 0
+    time_offset_s = 0
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        match move std.hot.try_box_claim<AuthHandshake>(handle) {
+            .Claimed(state) => {
+                let rc: i32 = BB_E_ARG
+                let next: AuthHandshake = match move state {
+                    .DhGen(s) => if auth_is_dh_gen_retry(packet) {
+                        rc = BB_RETRY
+                        .DhGen(move s)
+                    } else {
+                        match move try AwaitDhGen.on_dh_gen(move s, packet) {
+                            .Ok(.Complete { auth_key, salt: first_salt, time_offset_s: offset }) => match move std.hot.try_box_new_shared(move auth_key) {
+                                .Ok(h) => {
+                                    key = h
+                                    salt = first_salt
+                                    time_offset_s = offset
+                                    rc = BB_OK
+                                }
+                                .Err(back) => {
+                                    AuthKey.close(move back)
+                                    rc = BB_E_CRYPTO
+                                }
+                            }
+                            // Not reachable: the packet isn't a retry
+                            .Ok(.Retry { next, .. }) => AwaitDhGen.close(move next)
+                            .Err(e) => {
+                                rc = auth_status_of(e)
+                            }
+                        }
+                        .Spent
+                    }
+                    other => move other
+                }
+                std.hot.box_put(handle, move next)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Releases an exchange handle in any phase, wiping its secrets.
+@export("blueblood_auth_free")
+pub fn blueblood_auth_free(handle: u64) -> i32 {
+    provide { LibCrypto } {
+        match move std.hot.try_box_into_inner<AuthHandshake>(handle) {
+            .Some(h) => {
+                auth_handshake_close(move h)
+                BB_OK
+            }
+            .None => match move std.hot.try_box_claim<AuthHandshake>(handle) {
+                .Claimed(h) => {
+                    std.hot.box_put(handle, move h)
+                    BB_E_BUSY
+                }
+                .Busy => BB_E_BUSY
+                .Invalid => BB_E_HANDLE
+            }
+        }
+    }
+}
+
+/// Allocates an opaque hardware/EVP-backed `AuthKey` handle from a 256-byte key. Returns 0 on failure.
+@export("blueblood_key_new")
+pub fn blueblood_key_new(auth_key: [u8]) -> u64 needs { LibCrypto } {
+    let k = AuthKey.from_bytes(auth_key) catch {
+        CryptoError.InvalidLength => return 0u64
+        CryptoError.AuthKeyMismatch => return 0u64
+        CryptoError.MessageKeyMismatch => return 0u64
+        CryptoError.Backend => return 0u64
+    }
+    match move std.hot.try_box_new_shared(move k) {
+        .Ok(h) => h
+        .Err(back) => {
+            AuthKey.close(move back)
+            0u64
+        }
+    }
+}
+
+/// Writes the 8-byte `auth_key_id` for `key` into `out_id` (must be 8 bytes).
+@export("blueblood_key_id")
+pub fn blueblood_key_id(key: u64, mut out_id: [u8]) -> i32 {
+    if out_id.len() != 8 {
+        return BB_E_ARG
+    }
+    match move std.hot.try_box_claim<AuthKey>(key) {
+        .Claimed(k) => {
+            for i in 0..8 {
+                out_id[i] = k.key_id[i]
+            }
+            std.hot.box_put(key, move k)
+            BB_OK
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Releases and securely cleanses an `AuthKey` handle.
+@export("blueblood_key_free")
+pub fn blueblood_key_free(key: u64) -> i32 needs { LibCrypto } {
+    match move std.hot.try_box_into_inner<AuthKey>(key) {
+        .Some(k) => {
+            AuthKey.close(move k)
+            BB_OK
+        }
+        .None => match move std.hot.try_box_claim<AuthKey>(key) {
+            .Claimed(k) => {
+                std.hot.box_put(key, move k)
+                BB_E_BUSY
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Encrypts `body` in place using the hardware/EVP backend and writes 16-byte `msg_key`.
+@export("blueblood_seal")
+pub fn blueblood_seal(key: u64, dir: Direction, mut body: [u8], mut msg_key: [u8]) -> i32 needs { LibCrypto } {
+    if msg_key.len() != 16 {
+        return BB_E_ARG
+    }
+    match move std.hot.try_box_claim<AuthKey>(key) {
+        .Claimed(k) => {
+            let rc = try {
+                let mk = k.seal(dir, mut body)?
+                for i in 0..16 {
+                    msg_key[i] = mk[i]
+                }
+                BB_OK
+            } catch {
+                e => status_of(e)
+            }
+            std.hot.box_put(key, move k)
+            rc
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Decrypts and authenticates `body` in place; zeroes `body` on authentication/backend failure.
+@export("blueblood_open")
+pub fn blueblood_open(key: u64, dir: Direction, msg_key: [u8], mut body: [u8]) -> i32 needs { LibCrypto } {
+    if msg_key.len() != 16 {
+        return BB_E_ARG
+    }
+    let mk: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        mk[i] = msg_key[i]
+    }
+    match move std.hot.try_box_claim<AuthKey>(key) {
+        .Claimed(k) => {
+            let rc = try {
+                k.open(dir, mk, mut body)?
+                BB_OK
+            } catch {
+                e => status_of(e)
+            }
+            std.hot.box_put(key, move k)
+            rc
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+test "C-ABI dh_modexp pads its output, reduces oversized bases, handles zero edge cases, and rejects bad moduli" {
+    provide { LibCrypto } {
+        // 4^13 mod 497 = 445
+        let base: [u8; 1] = [4u8]
+        let exp: [u8; 1] = [13u8]
+        let modulus: [u8; 2] = [0x01u8, 0xf1u8]
+        let out: [u8; 4] = [0xffu8; 4]
+        assert blueblood_dh_modexp(base, exp, modulus, mut out) == BB_OK
+        assert out[0] == 0u8 && out[1] == 0u8 && out[2] == 0x01u8 && out[3] == 0xbdu8
+
+        // base == modulus -> 0^13 mod 497 = 0
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(modulus, exp, modulus, mut out) == BB_OK
+        for b in out { assert b == 0u8 }
+
+        // base > modulus (501 = 497 + 4) -> 501^13 mod 497 = 445
+        let big_base: [u8; 3] = [0x00u8, 0x01u8, 0xf5u8]
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(big_base, exp, modulus, mut out) == BB_OK
+        assert out[0] == 0u8 && out[1] == 0u8 && out[2] == 0x01u8 && out[3] == 0xbdu8
+
+        // exp == 0 -> base^0 mod 497 = 1 (including 0^0 = 1)
+        let zero: [u8; 4] = [0u8; 4]
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(base, zero, modulus, mut out) == BB_OK
+        assert out[0] == 0u8 && out[1] == 0u8 && out[2] == 0u8 && out[3] == 1u8
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(zero, zero, modulus, mut out) == BB_OK
+        assert out[0] == 0u8 && out[1] == 0u8 && out[2] == 0u8 && out[3] == 1u8
+
+        // 0^13 mod 497 = 0
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(zero, exp, modulus, mut out) == BB_OK
+        for b in out { assert b == 0u8 }
+
+        let even: [u8; 2] = [0x01u8, 0xf0u8]
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(base, exp, even, mut out) == BB_E_ARG
+        for b in out {
+            assert b == 0u8
+        }
+        let one: [u8; 1] = [1u8]
+        out = [0xffu8; 4]
+        assert blueblood_dh_modexp(base, exp, one, mut out) == BB_E_ARG
+        for b in out {
+            assert b == 0u8
+        }
+        let short: [u8; 1] = [0u8]
+        assert blueblood_dh_modexp(base, exp, modulus, mut short) == BB_E_ARG
+    }
+}
+
+test "C-ABI auth handles run a handshake to a usable key and end on a rejected message" {
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        let out: [u8; 512] = [0u8; 512]
+        let n: u64 = 0
+
+        // The exported entry point only trusts Telegram's keys, so seed a handle that trusts the mock DC
+        let e: [u8; 3] = [1u8, 0u8, 1u8]
+        let keys: Vec<RsaPublicKey> = [RsaPublicKey.new(auth_test_hex(TEST_RSA_N), e)?]
+        let fingerprint = keys[0].fingerprint
+        let dc = auth_mock_new(.GenRetryOnce)
+        let q1 = std.bytes.Bytes.new()
+        let s1 = AwaitResPq.start(2i32, move keys, mut q1)?
+        let h: u64 = match move std.hot.try_box_new_shared<AuthHandshake>(.ResPq(move s1)) {
+            .Ok(raw) => raw
+            .Err(back) => {
+                auth_handshake_close(move back)
+                0u64
+            }
+        }
+        assert h != 0u64
+
+        let r1 = auth_mock_res_pq(mut dc, std.bytes.Bytes.into_vec(move q1), fingerprint)?
+        assert blueblood_auth_step(h, r1, mut out, mut n) == BB_OK
+        let r2 = auth_mock_dh_params(mut dc, out[0..n].to_vec(), fingerprint)?
+        assert blueblood_auth_step(h, r2, mut out, mut n) == BB_OK
+        let again = auth_mock_dh_gen(mut dc, out[0..n].to_vec())?
+        let key: u64 = 0
+        let salt: i64 = 0
+        let offset: i64 = 0
+        // finish can't write a request, so it hands the retry to step without disturbing the exchange
+        assert blueblood_auth_finish(h, again, mut key, mut salt, mut offset) == BB_RETRY && key == 0u64
+        assert blueblood_auth_step(h, again, mut out, mut n) == BB_OK && n > 0
+        let r3 = auth_mock_dh_gen(mut dc, out[0..n].to_vec())?
+        // Nor does step accept the final answer
+        assert blueblood_auth_step(h, r3, mut out, mut n) == BB_E_ARG && n == 0
+
+        assert blueblood_auth_finish(h, r3, mut key, mut salt, mut offset) == BB_OK
+        assert key != 0u64 && salt != 0i64 && offset < 0i64
+        let negotiated = key
+        let kid: [u8; 8] = [0u8; 8]
+        assert blueblood_key_id(negotiated, mut kid) == BB_OK
+        assert std.crypto.ct_eq(kid, auth_test_sha1(dc.auth_key)?[12..20])
+        assert blueblood_key_free(negotiated) == BB_OK
+        assert blueblood_auth_finish(h, r3, mut key, mut salt, mut offset) == BB_E_ARG && key == 0u64
+        assert blueblood_auth_free(h) == BB_OK
+        assert blueblood_auth_free(h) == BB_E_HANDLE
+
+        let h2 = blueblood_auth_new(2i32, mut out, mut n)
+        assert h2 != 0u64 && n == 40
+        // The mock DC's answer carries another exchange's nonce
+        assert blueblood_auth_step(h2, r1, mut out, mut n) == BB_E_AUTH && n == 0
+        assert blueblood_auth_step(h2, r1, mut out, mut n) == BB_E_ARG
+        assert blueblood_auth_free(h2) == BB_OK
+        assert blueblood_auth_new(2i32, mut out[0..100], mut n) == 0u64
+    }
+}
+
+test "C-ABI handles, key_id, seal/open round-trip, tamper zeroing, and stale handle rejection" {
+    provide { LibCrypto } {
+        let raw: [u8; 256] = [7u8; 256]
+        let h = blueblood_key_new(raw)
+        assert h != 0u64
+
+        let kid: [u8; 8] = [0u8; 8]
+        assert blueblood_key_id(h, mut kid) == BB_OK
+
+        let body: [u8; 32] = [0x5au8; 32]
+        let mk: [u8; 16] = [0u8; 16]
+        assert blueblood_seal(h, .ServerToClient, mut body, mut mk) == BB_OK
+        assert blueblood_open(h, .ServerToClient, mk, mut body) == BB_OK
+        for b in body {
+            assert b == 0x5au8
+        }
+
+        // Tamper -> BB_E_AUTH and zeroed body
+        let bad_mk: [u8; 16] = [0u8; 16]
+        assert blueblood_open(h, .ServerToClient, bad_mk, mut body) == BB_E_AUTH
+        for b in body {
+            assert b == 0u8
+        }
+
+        assert blueblood_key_free(h) == BB_OK
+        assert blueblood_key_free(h) == BB_E_HANDLE
+        assert blueblood_open(h, .ServerToClient, mk, mut body) == BB_E_HANDLE
+    }
+}
