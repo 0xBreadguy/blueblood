@@ -50,6 +50,7 @@ priv struct CtrPtr {
 /// still has one owner: its EVP context is not locked, and `AuthKey` and `Aes256Ctr` are linear.
 pub shareable extern service LibCrypto {
     priv fn key_new(auth_key: [u8], force_kernel: u32, @ptr mut key_id: [u8], @ptr mut aux_hash: [u8]) -> Option<KeyPtr> = "bb_key_new"
+    priv fn key_clone(k: KeyPtr, @ptr mut key_id: [u8], @ptr mut aux_hash: [u8]) -> Option<KeyPtr> = "bb_key_clone"
     priv fn key_free(k: KeyPtr) = "bb_key_free"
     priv fn key_kernel(k: KeyPtr) -> u32 = "bb_key_kernel"
     priv fn store_key_bytes(k: KeyPtr, mut out: [u8]) -> i32 = "bb_store_key_bytes"
@@ -108,6 +109,16 @@ pub fn AuthKey.from_secret(move bytes: std.crypto.Secret<Vec<u8>>) -> AuthKey ne
 /// Active C kernel ID (`1` = portable AWS-LC EVP, `2` = x86-64 AES-NI + AWS-LC EVP SHA-256).
 pub fn AuthKey.kernel(k: AuthKey) -> u32 needs { LibCrypto } {
     LibCrypto.key_kernel(k.raw)
+}
+
+/// Clones the key in C storage with fresh EVP contexts without exposing raw key bytes to Blood.
+pub fn AuthKey.clone_key(k: AuthKey) -> AuthKey needs { LibCrypto } fails { CryptoError } {
+    let key_id: [u8; 8] = [0u8; 8]
+    let aux_hash: [u8; 8] = [0u8; 8]
+    let .Some(raw) = LibCrypto.key_clone(k.raw, mut key_id, mut aux_hash) else {
+        fail .Backend
+    }
+    AuthKey { raw: raw, key_id: key_id, aux_hash: aux_hash }
 }
 
 pub fn AuthKey.close(move k: AuthKey) needs { LibCrypto } {

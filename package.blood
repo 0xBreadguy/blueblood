@@ -1,11 +1,12 @@
 Package {
     name: "blueblood"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     entry: "blueblood.main"
     ffi: Ffi {
         symbols: [
             "bb_key_new",
+            "bb_key_clone",
             "bb_key_free",
             "bb_key_kernel",
             "bb_store_key_bytes",

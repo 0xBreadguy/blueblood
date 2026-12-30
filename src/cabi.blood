@@ -15,25 +15,84 @@ namespace blueblood
 //     linked AWS-LC registers thread-local destructors for its per-thread state.
 //
 // Status convention (non-zero success because Blood cdylib returns 0 on trap):
-//   1 = OK
-//   2 = Telegram asked for a new DH key (blueblood_auth_finish only; see below)
-//   0 = Blood runtime trap (caller should inspect blood_last_trap_code() on same thread)
-//  -1 = Invalid argument / buffer length
-//  -2 = Authentication failure (msg_key mismatch; body zeroed)
-//  -3 = Crypto backend error
-//  -4 = Invalid or freed handle
-//  -5 = Handle busy (concurrent use from another thread)
-//  -6 = Telegram refused the key exchange (start a new one)
+//   1 = BB_OK         (operation committed)
+//   2 = BB_RETRY      (blueblood_auth_finish only: Telegram asked for a new DH key)
+//   3 = BB_EMPTY      (nothing ready: need more bytes, no queued events, no pending acks, or not in flight)
+//   4 = BB_DRAIN      (blueblood_transport_feed: RX buffer full before all input was consumed; drain frames and retry tail)
+//   0 = BB_TRAP       (Blood runtime trap; inspect blood_last_trap_code() on same thread)
+//  -1 = BB_E_ARG      (invalid argument, length, alignment, flag, or clock range)
+//  -2 = BB_E_AUTH     (authentication failure: key_id, msg_key, or GCM tag mismatch)
+//  -3 = BB_E_CRYPTO   (crypto or entropy backend error)
+//  -4 = BB_E_HANDLE   (invalid, wrong-type, or freed handle)
+//  -5 = BB_E_BUSY     (handle busy: concurrent use from another thread)
+//  -6 = BB_E_SERVER   (Telegram refused the key exchange)
+//  -7 = BB_E_SMALL_BUF (output buffer too small; required size written, zero state changed)
+//  -8 = BB_E_TRANSPORT (peer sent MTProto transport status error e.g. -404/-429; exact code in server_status; transport poisoned)
+//  -9 = BB_E_PROTOCOL (malformed wire frame, CRC, sequence, TL, envelope, or service message)
+// -10 = BB_E_STALE    (authentic packet is a replay or belongs to an old session; drop and continue)
+// -11 = BB_E_LIMIT    (bounded queue, flight table, ACK queue, or handle/sequence limit reached; zero state changed)
+// -12 = BB_E_NEWER    (sealed key blob has a newer schema epoch than this library supports)
 // ============================================================================
 
 const BB_OK: i32 = 1
 const BB_RETRY: i32 = 2
+const BB_EMPTY: i32 = 3
+const BB_DRAIN: i32 = 4
 const BB_E_ARG: i32 = -1
 const BB_E_AUTH: i32 = -2
 const BB_E_CRYPTO: i32 = -3
 const BB_E_HANDLE: i32 = -4
 const BB_E_BUSY: i32 = -5
 const BB_E_SERVER: i32 = -6
+const BB_E_SMALL_BUF: i32 = -7
+const BB_E_TRANSPORT: i32 = -8
+const BB_E_PROTOCOL: i32 = -9
+const BB_E_STALE: i32 = -10
+const BB_E_LIMIT: i32 = -11
+const BB_E_NEWER: i32 = -12
+
+const BB_TRANSPORT_ABRIDGED: u32 = 0u32
+const BB_TRANSPORT_INTERMEDIATE: u32 = 1u32
+const BB_TRANSPORT_FULL: u32 = 2u32
+const BB_TRANSPORT_OBFUSCATED: u32 = 1u32
+
+const BB_EVENT_NONE: u32 = 0u32
+const BB_EVENT_RESULT: u32 = 1u32
+const BB_EVENT_RPC_ERROR: u32 = 2u32
+const BB_EVENT_RESEND: u32 = 3u32
+const BB_EVENT_BAD_MESSAGE: u32 = 4u32
+const BB_EVENT_ACKNOWLEDGED: u32 = 5u32
+const BB_EVENT_NEW_SESSION: u32 = 6u32
+const BB_EVENT_FUTURE_SALTS: u32 = 7u32
+const BB_EVENT_PING: u32 = 8u32
+const BB_EVENT_PONG: u32 = 9u32
+const BB_EVENT_MESSAGE: u32 = 10u32
+
+const BB_RPC_ERROR_NONE: u32 = 0u32
+const BB_RPC_ERROR_OTHER: u32 = 1u32
+const BB_RPC_ERROR_FLOOD_WAIT: u32 = 2u32
+const BB_RPC_ERROR_PHONE_MIGRATE: u32 = 3u32
+const BB_RPC_ERROR_FILE_MIGRATE: u32 = 4u32
+const BB_RPC_ERROR_NETWORK_MIGRATE: u32 = 5u32
+const BB_RPC_ERROR_USER_MIGRATE: u32 = 6u32
+const BB_RPC_ERROR_STATS_MIGRATE: u32 = 7u32
+const BB_RPC_ERROR_FLOOD_PREMIUM_WAIT: u32 = 8u32
+const BB_RPC_ERROR_SLOWMODE_WAIT: u32 = 9u32
+const BB_RPC_ERROR_AUTH_KEY_UNREGISTERED: u32 = 10u32
+
+const BB_EVENT_HAS_DELAY: u32 = 1u32
+
+const KEY_BLOB_MAGIC: u32 = 0x4b41_4242u32
+const KEY_BLOB_EPOCH: u32 = 1u32
+const KEY_BLOB_HEADER: u64 = 8
+const KEY_BLOB_NONCE: u64 = 12
+const KEY_BLOB_LEN: u64 = 292
+
+const TRANSPORT_RX_SLACK: u64 = 65_536
+const MAX_QUEUED_EVENTS: u64 = 4096
+const MAX_QUEUED_BYTES: u64 = 33_554_432
+const MAX_TIME_OFFSET_S: i64 = 4_000_000_000i64
+const MAX_WALL_NS: i64 = 4_294_967_296_000_000_000i64
 
 priv fn status_of(e: CryptoError) -> i32 {
     match e {
@@ -395,6 +454,1240 @@ pub fn blueblood_open(key: u64, dir: Direction, msg_key: [u8], mut body: [u8]) -
     }
 }
 
+// ----------------------------------------------------------------------------
+// Authenticated Key Persistence (292-byte AES-256-GCM blob; never exposes raw
+// 256-byte keys to callers)
+// Format: "BBAK" | epoch LE32 (=1) | nonce[12] | AES-256-GCM(key[256]) | tag[16]
+// ----------------------------------------------------------------------------
+
+/// Exports `key` as a 292-byte authenticated blob encrypted under 32-byte `wrap_key`.
+/// If `out` is too small, sets `written = 292` and returns `BB_E_SMALL_BUF` with no state changed.
+@export("blueblood_key_export")
+pub fn blueblood_key_export(key: u64, wrap_key: [u8], mut out: [u8], mut written: u64) -> i32 {
+    written = 0
+    if wrap_key.len() != 32 {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live } {
+        match move std.hot.try_box_claim<AuthKey>(key) {
+            .Claimed(k) => {
+                let rc: i32 = if out.len() < KEY_BLOB_LEN {
+                    written = KEY_BLOB_LEN
+                    BB_E_SMALL_BUF
+                } else {
+                    try {
+                        let plain = std.bytes.Bytes.zeroed(256)
+                        defer plain.zeroize()
+                        check_status(LibCrypto.store_key_bytes(k.raw, mut plain.slice_mut(0, 256)))?
+                        let nonce = std.sys.Random.bytes(KEY_BLOB_NONCE) catch { _ => fail CryptoError.Backend }
+                        if nonce.len() != KEY_BLOB_NONCE { fail CryptoError.Backend }
+                        let header = std.bytes.Bytes.with_capacity(KEY_BLOB_HEADER)
+                        header.push_u32_le(KEY_BLOB_MAGIC)
+                        header.push_u32_le(KEY_BLOB_EPOCH)
+                        let sealed = std.bytes.Bytes.zeroed(272)
+                        defer sealed.zeroize()
+                        gcm_seal(wrap_key, nonce, header.view_of(), plain.view_of(), mut sealed.slice_mut(0, 272))?
+                        for i in 0..KEY_BLOB_HEADER {
+                            out[i] = header.byte(i)
+                        }
+                        for i in 0..KEY_BLOB_NONCE {
+                            out[KEY_BLOB_HEADER + i] = nonce[i]
+                        }
+                        for i in 0..272 {
+                            out[KEY_BLOB_HEADER + KEY_BLOB_NONCE + i] = sealed.byte(i)
+                        }
+                        written = KEY_BLOB_LEN
+                        BB_OK
+                    } catch {
+                        e => status_of(e)
+                    }
+                }
+                std.hot.box_put(key, move k)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Imports an `AuthKey` handle from a 292-byte blob produced by `blueblood_key_export`.
+/// Returns `BB_E_NEWER` if the blob has a newer schema epoch, or `BB_E_AUTH` on authentication failure.
+@export("blueblood_key_import")
+pub fn blueblood_key_import(wrap_key: [u8], sealed: [u8], mut key: u64) -> i32 {
+    key = 0
+    if wrap_key.len() != 32 || sealed.len() < KEY_BLOB_HEADER {
+        return BB_E_ARG
+    }
+    if read_u32_le(sealed, 0) != KEY_BLOB_MAGIC {
+        return BB_E_ARG
+    }
+    let epoch = read_u32_le(sealed, 4)
+    if epoch > KEY_BLOB_EPOCH {
+        return BB_E_NEWER
+    }
+    if epoch != KEY_BLOB_EPOCH || sealed.len() != KEY_BLOB_LEN {
+        return BB_E_ARG
+    }
+    provide { LibCrypto } {
+        let plain = std.bytes.Bytes.zeroed(256)
+        defer plain.zeroize()
+        let dec_rc = try {
+            gcm_open(
+                wrap_key,
+                sealed[KEY_BLOB_HEADER..KEY_BLOB_HEADER + KEY_BLOB_NONCE],
+                sealed[0..KEY_BLOB_HEADER],
+                sealed[KEY_BLOB_HEADER + KEY_BLOB_NONCE..KEY_BLOB_LEN],
+                mut plain.slice_mut(0, 256),
+            )?
+            BB_OK
+        } catch {
+            e => status_of(e)
+        }
+        if dec_rc != BB_OK {
+            return dec_rc
+        }
+        let made = try AuthKey.from_bytes(plain.view_of())
+        match move made {
+            .Ok(ak) => match move std.hot.try_box_new_shared(move ak) {
+                .Ok(h) => {
+                    key = h
+                    BB_OK
+                }
+                .Err(back) => {
+                    AuthKey.close(move back)
+                    BB_E_LIMIT
+                }
+            }
+            .Err(e) => status_of(e)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Sans-I/O Transport Framing (Abridged / Intermediate / Full + optional Obfuscated)
+// ----------------------------------------------------------------------------
+
+priv linear struct CTransport {
+    priv kind: TransportKind
+    priv obf: Option<ObfuscatedTransport>
+    priv full: FullTransport
+    priv init: bool
+    priv max_payload: u64
+    priv unsent_preamble: Vec<u8>
+    priv rx: std.bytes.Bytes
+    priv rx_off: u64
+    priv pending_span: Option<UnpackedSpan>
+    priv sticky_error: i32
+    priv sticky_status: i32
+}
+
+priv fn CTransport.close(move t: CTransport) needs { LibCrypto } {
+    let CTransport {
+        kind: _,
+        obf,
+        full: _,
+        init: _,
+        max_payload: _,
+        unsent_preamble: _,
+        rx,
+        rx_off: _,
+        pending_span: _,
+        sticky_error: _,
+        sticky_status: _,
+    } = move t
+    rx.zeroize()
+    if move obf is .Some(o) {
+        ObfuscatedTransport.close(move o)
+    }
+}
+
+priv fn CTransport.compact_rx(mut t: CTransport) {
+    if t.rx_off >= t.rx.len() {
+        t.rx.clear()
+        t.rx_off = 0
+    } else if t.rx_off > 0 {
+        t.rx.consume(t.rx_off)
+        t.rx_off = 0
+    }
+}
+
+priv fn transport_apply_obf(mut obf: Option<ObfuscatedTransport>, mut bytes: [u8], sending: bool)
+    needs { LibCrypto } fails { CryptoError } {
+    let .Some(cipher) = std.mem.replace(mut obf, .None) else { return }
+    let res = if sending { try cipher.encrypt_chunk(mut bytes) } else { try cipher.decrypt_chunk(mut bytes) }
+    let old = std.mem.replace(mut obf, .Some(move cipher))
+    if move old is .Some(unused) {
+        ObfuscatedTransport.close(move unused)
+    }
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn parse_transport_kind(kind: u32) -> Option<TransportKind> {
+    match kind {
+        BB_TRANSPORT_ABRIDGED => .Some(.Abridged)
+        BB_TRANSPORT_INTERMEDIATE => .Some(.Intermediate)
+        BB_TRANSPORT_FULL => .Some(.Full)
+        _ => .None
+    }
+}
+
+priv fn transport_pack_len(t: CTransport, payload_len: u64) -> u64 {
+    let preamble = t.unsent_preamble.len()
+    let frame = match t.kind {
+        .Abridged => {
+            let words = payload_len / 4
+            let init_b: u64 = if !t.init { 1 } else { 0 }
+            let hdr_b: u64 = if words < 127 { 1 } else { 4 }
+            init_b + hdr_b + payload_len
+        }
+        .Intermediate => {
+            let init_b: u64 = if !t.init { 4 } else { 0 }
+            init_b + 4 + payload_len
+        }
+        .Full => 12 + payload_len
+    }
+    preamble + frame
+}
+
+/// Creates a sans-I/O transport handle (`kind`: 0=Abridged, 1=Intermediate, 2=Full; `flags`: bit 0 = obfuscated;
+/// `max_payload`: 0 selects 16 MiB, else 4-byte-aligned in `4..=16 MiB`).
+/// Any required protocol init tag or 64-byte obfuscated preamble is emitted automatically on the first `pack`.
+@export("blueblood_transport_new")
+pub fn blueblood_transport_new(kind: u32, flags: u32, max_payload: u64, mut transport: u64) -> i32 {
+    transport = 0
+    let .Some(tk) = parse_transport_kind(kind) else {
+        return BB_E_ARG
+    }
+    if flags != 0u32 && flags != BB_TRANSPORT_OBFUSCATED {
+        return BB_E_ARG
+    }
+    let obfuscated = flags == BB_TRANSPORT_OBFUSCATED
+    if obfuscated && tk == .Full {
+        return BB_E_ARG
+    }
+    let limit = if max_payload == 0 { DEFAULT_MAX_PAYLOAD } else { max_payload }
+    if limit < 4 || limit > DEFAULT_MAX_PAYLOAD || limit % 4 != 0 {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live } {
+        if obfuscated {
+            let hdr = std.bytes.Bytes.with_capacity(64)
+            let created: Result<ObfuscatedTransport, i32> = try {
+                Result.Ok(ObfuscatedTransport.new(tk, mut hdr)?)
+            } catch {
+                CryptoError.InvalidLength => Result.Err(BB_E_ARG)
+                CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch => Result.Err(BB_E_AUTH)
+                CryptoError.Backend => Result.Err(BB_E_CRYPTO)
+                TransportError.InvalidInitialization => Result.Err(BB_E_CRYPTO)
+                TransportError.BadHeader
+                | TransportError.InvalidLength
+                | TransportError.FrameTooLarge { .. }
+                | TransportError.BadSeq { .. }
+                | TransportError.BadCrc { .. }
+                | TransportError.Status { .. }
+                | TransportError.SequenceExhausted => Result.Err(BB_E_ARG)
+                std.os.Errno { .. } => Result.Err(BB_E_CRYPTO)
+            }
+            match move created {
+                .Ok(cipher) => {
+                    let ct = CTransport {
+                        kind: tk,
+                        obf: .Some(move cipher),
+                        full: FullTransport.new(),
+                        init: true,
+                        max_payload: limit,
+                        unsent_preamble: std.bytes.Bytes.into_vec(move hdr),
+                        rx: std.bytes.Bytes.with_capacity(4096),
+                        rx_off: 0,
+                        pending_span: .None,
+                        sticky_error: 0,
+                        sticky_status: 0,
+                    }
+                    match move std.hot.try_box_new_shared(move ct) {
+                        .Ok(h) => {
+                            transport = h
+                            BB_OK
+                        }
+                        .Err(back) => {
+                            CTransport.close(move back)
+                            BB_E_LIMIT
+                        }
+                    }
+                }
+                .Err(rc) => rc
+            }
+        } else {
+            let ct = CTransport {
+                kind: tk,
+                obf: .None,
+                full: FullTransport.new(),
+                init: false,
+                max_payload: limit,
+                unsent_preamble: [],
+                rx: std.bytes.Bytes.with_capacity(4096),
+                rx_off: 0,
+                pending_span: .None,
+                sticky_error: 0,
+                sticky_status: 0,
+            }
+            match move std.hot.try_box_new_shared(move ct) {
+                .Ok(h) => {
+                    transport = h
+                    BB_OK
+                }
+                .Err(back) => {
+                    CTransport.close(move back)
+                    BB_E_LIMIT
+                }
+            }
+        }
+    }
+}
+
+/// Frames (and, when obfuscated, stream-encrypts) one payload into `out`.
+/// On `BB_E_SMALL_BUF`, `written` receives the exact required byte count and no transport state changes.
+@export("blueblood_transport_pack")
+pub fn blueblood_transport_pack(transport: u64, payload: [u8], mut out: [u8], mut written: u64) -> i32 {
+    written = 0
+    if payload.len() < 4 || payload.len() % 4 != 0 || payload.len() > DEFAULT_MAX_PAYLOAD {
+        return BB_E_ARG
+    }
+    provide { LibCrypto } {
+        match move std.hot.try_box_claim<CTransport>(transport) {
+            .Claimed(t) => {
+                let rc: i32 = if t.sticky_error != 0 {
+                    t.sticky_error
+                } else if payload.len() > t.max_payload {
+                    BB_E_ARG
+                } else {
+                    let need = transport_pack_len(t, payload.len())
+                    if out.len() < need {
+                        written = need
+                        BB_E_SMALL_BUF
+                    } else {
+                        let wire = std.bytes.Bytes.with_capacity(need)
+                        defer wire.zeroize()
+                        if !t.unsent_preamble.is_empty() {
+                            wire.push_bytes(t.unsent_preamble)
+                        }
+                        let frame_start = wire.len()
+                        let next_full = t.full
+                        match t.kind {
+                            .Abridged => {
+                                let tr = AbridgedTransport { init: t.init }
+                                tr.pack_into(payload, mut wire)
+                            }
+                            .Intermediate => {
+                                let tr = IntermediateTransport { init: t.init }
+                                tr.pack_into(payload, mut wire)
+                            }
+                            .Full => next_full.pack_into(payload, mut wire)
+                        }
+                        let wire_end = wire.len()
+                        let enc_rc = try {
+                            transport_apply_obf(mut t.obf, mut wire.slice_mut(frame_start, wire_end), true)?
+                            BB_OK
+                        } catch {
+                            e => status_of(e)
+                        }
+                        if enc_rc != BB_OK {
+                            t.sticky_error = enc_rc
+                            enc_rc
+                        } else {
+                            t.unsent_preamble.clear()
+                            t.init = true
+                            t.full = next_full
+                            for i in 0..wire_end {
+                                out[i] = wire.byte(i)
+                            }
+                            written = wire_end
+                            BB_OK
+                        }
+                    }
+                }
+                std.hot.box_put(transport, move t)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Feeds incoming socket bytes into the transport receive buffer (decrypting newly accepted bytes
+/// when obfuscated). Returns `BB_OK` when all input bytes were accepted, or `BB_DRAIN` if the RX
+/// buffer reached capacity after accepting `consumed` bytes (drain `next_frame` and feed the tail).
+@export("blueblood_transport_feed")
+pub fn blueblood_transport_feed(transport: u64, data: [u8], mut consumed: u64) -> i32 {
+    consumed = 0
+    provide { LibCrypto } {
+        match move std.hot.try_box_claim<CTransport>(transport) {
+            .Claimed(t) => {
+                let rc: i32 = if t.sticky_error != 0 {
+                    t.sticky_error
+                } else if data.is_empty() {
+                    BB_OK
+                } else {
+                    let cap = t.max_payload + 12 + TRANSPORT_RX_SLACK
+                    let unread = t.rx.len() - t.rx_off
+                    let avail = if unread < cap { cap - unread } else { 0 }
+                    if avail == 0 {
+                        BB_DRAIN
+                    } else {
+                        let take = if data.len() <= avail { data.len() } else { avail }
+                        if t.rx_off > 0 && (t.rx.len() + take > cap || (t.rx_off >= 65_536 && t.rx_off * 2 >= t.rx.len())) {
+                            t.compact_rx()
+                        }
+                        let cur = t.rx.len()
+                        t.rx.push_bytes(data[0..take])
+                        let dec_rc = try {
+                            transport_apply_obf(mut t.obf, mut t.rx.slice_mut(cur, cur + take), false)?
+                            BB_OK
+                        } catch {
+                            e => status_of(e)
+                        }
+                        if dec_rc != BB_OK {
+                            t.rx.truncate_zeroize(cur)
+                            t.sticky_error = dec_rc
+                            dec_rc
+                        } else {
+                            consumed = take
+                            if take == data.len() { BB_OK } else { BB_DRAIN }
+                        }
+                    }
+                }
+                std.hot.box_put(transport, move t)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+priv fn transport_copy_frame(mut t: CTransport, span: UnpackedSpan, mut out: [u8], mut written: u64) -> i32 {
+    let plen = span.end - span.start
+    if out.len() < plen {
+        t.pending_span = .Some(span)
+        written = plen
+        return BB_E_SMALL_BUF
+    }
+    let base = t.rx_off + span.start
+    for i in 0..plen {
+        out[i] = t.rx.byte(base + i)
+    }
+    t.rx_off += span.next_offset
+    t.pending_span = .None
+    if t.rx_off >= t.rx.len() || (t.rx_off >= 65_536 && t.rx_off * 2 >= t.rx.len()) {
+        t.compact_rx()
+    }
+    if t.kind == .Full {
+        t.full.recv_seq = t.full.recv_seq.wrapping_add(1u32)
+    }
+    written = plen
+    BB_OK
+}
+
+/// Extracts the next complete frame from the transport buffer into `out`.
+/// Returns `BB_OK` with payload length in `written`, `BB_EMPTY` when more wire bytes are needed,
+/// `BB_E_SMALL_BUF` (with exact required size in `written` and frame preserved), `BB_E_TRANSPORT`
+/// (with exact negative status like -404/-429 in `server_status`), or `BB_E_PROTOCOL` on framing errors.
+@export("blueblood_transport_next_frame")
+pub fn blueblood_transport_next_frame(transport: u64, mut out: [u8], mut written: u64, mut server_status: i32) -> i32 {
+    written = 0
+    server_status = 0
+    match move std.hot.try_box_claim<CTransport>(transport) {
+        .Claimed(t) => {
+            let rc: i32 = if t.pending_span is .Some(span) {
+                transport_copy_frame(mut t, span, mut out, mut written)
+            } else if t.sticky_error != 0 {
+                server_status = t.sticky_status
+                t.sticky_error
+            } else {
+                let unread = t.rx.view_of()[t.rx_off..t.rx.len()]
+                let decoded = match t.kind {
+                    .Abridged => try AbridgedTransport.decode(unread, t.max_payload)
+                    .Intermediate => try IntermediateTransport.decode(unread, t.max_payload)
+                    .Full => {
+                        let tmp = t.full
+                        try tmp.decode(unread, t.max_payload)
+                    }
+                }
+                match decoded {
+                    .Ok(.NeedMore { .. }) => BB_EMPTY
+                    .Ok(.QuickAck { .. }) => {
+                        t.sticky_error = BB_E_PROTOCOL
+                        BB_E_PROTOCOL
+                    }
+                    .Ok(.Frame { span }) => transport_copy_frame(mut t, span, mut out, mut written)
+                    .Err(.Status { code }) => {
+                        t.sticky_error = BB_E_TRANSPORT
+                        t.sticky_status = code
+                        server_status = code
+                        BB_E_TRANSPORT
+                    }
+                    .Err(_) => {
+                        t.sticky_error = BB_E_PROTOCOL
+                        BB_E_PROTOCOL
+                    }
+                }
+            }
+            std.hot.box_put(transport, move t)
+            rc
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Releases a transport handle and wipes its receive buffer and CTR cipher state.
+@export("blueblood_transport_free")
+pub fn blueblood_transport_free(transport: u64) -> i32 {
+    provide { LibCrypto } {
+        match move std.hot.try_box_into_inner<CTransport>(transport) {
+            .Some(t) => {
+                CTransport.close(move t)
+                BB_OK
+            }
+            .None => match move std.hot.try_box_claim<CTransport>(transport) {
+                .Claimed(t) => {
+                    std.hot.box_put(transport, move t)
+                    BB_E_BUSY
+                }
+                .Busy => BB_E_BUSY
+                .Invalid => BB_E_HANDLE
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Sans-I/O Encrypted MTProto 2.0 Session (`EncryptedMtp`)
+// ----------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct SessionInfo {
+    pub session_id: i64
+    pub salt: i64
+    pub time_offset_s: i64
+    pub in_flight: u64
+    pub pending_acks: u64
+    pub pending_events: u64
+}
+
+@repr(C)
+pub struct SessionEventInfo {
+    pub kind: u32
+    pub error_kind: u32
+    pub code: i32
+    pub disconnect_delay_s: i32
+    pub count: u32
+    pub flags: u32
+    pub value: i64
+    pub request_id: u64
+    pub message_id: u64
+    pub ping_id: i64
+    pub unique_id: u64
+    pub salt: i64
+    pub payload_len: u64
+}
+
+priv fn empty_session_info() -> SessionInfo {
+    SessionInfo {
+        session_id: 0,
+        salt: 0,
+        time_offset_s: 0,
+        in_flight: 0,
+        pending_acks: 0,
+        pending_events: 0,
+    }
+}
+
+priv fn empty_event_info() -> SessionEventInfo {
+    SessionEventInfo {
+        kind: BB_EVENT_NONE,
+        error_kind: BB_RPC_ERROR_NONE,
+        code: 0,
+        disconnect_delay_s: 0,
+        count: 0,
+        flags: 0,
+        value: 0,
+        request_id: 0,
+        message_id: 0,
+        ping_id: 0,
+        unique_id: 0,
+        salt: 0,
+        payload_len: 0,
+    }
+}
+
+priv struct CEvent {
+    priv info: SessionEventInfo
+    priv payload: Vec<u8>
+}
+
+priv linear struct CSession {
+    priv mtp: EncryptedMtp
+    priv events: Vec<CEvent>
+    priv event_head: u64
+    priv queued_bytes: u64
+}
+
+priv fn CSession.pending_events(s: CSession) -> u64 {
+    s.events.len() - s.event_head
+}
+
+priv fn CSession.close(move s: CSession) needs { LibCrypto } {
+    let CSession { mtp, events: _, event_head: _, queued_bytes: _ } = move s
+    EncryptedMtp.close(move mtp)
+}
+
+priv fn resolve_wall_ns(now_unix_ns: i64, offset_ns: i64) -> Option<i64> needs { std.sys.Clock } {
+    if now_unix_ns < 0i64 {
+        return .None
+    }
+    let wall = if now_unix_ns == 0i64 { std.sys.Clock.wall().ns } else { now_unix_ns }
+    if wall <= 0i64 || wall >= MAX_WALL_NS {
+        return .None
+    }
+    let eff = wall.saturating_add(offset_ns)
+    if eff <= 0i64 || eff >= MAX_WALL_NS {
+        return .None
+    }
+    .Some(wall)
+}
+
+priv fn session_pack_status(e: SessionError) -> i32 {
+    match e {
+        .InvalidBodyLength => BB_E_ARG
+        .SequenceExhausted => BB_E_LIMIT
+        .InvalidEntropy => BB_E_CRYPTO
+        .InvalidPadding | .WrongSession | .BadMessageId | .Replay => BB_E_PROTOCOL
+    }
+}
+
+priv fn rpc_error_meta(err: RpcError) -> (u32, i64) {
+    match err {
+        .Other { .. } => (BB_RPC_ERROR_OTHER, 0i64)
+        .FloodWait { seconds } => (BB_RPC_ERROR_FLOOD_WAIT, seconds.to_i64())
+        .PhoneMigrate { dc } => (BB_RPC_ERROR_PHONE_MIGRATE, dc.to_i64())
+        .FileMigrate { dc } => (BB_RPC_ERROR_FILE_MIGRATE, dc.to_i64())
+        .NetworkMigrate { dc } => (BB_RPC_ERROR_NETWORK_MIGRATE, dc.to_i64())
+        .UserMigrate { dc } => (BB_RPC_ERROR_USER_MIGRATE, dc.to_i64())
+        .StatsMigrate { dc } => (BB_RPC_ERROR_STATS_MIGRATE, dc.to_i64())
+        .FloodPremiumWait { seconds } => (BB_RPC_ERROR_FLOOD_PREMIUM_WAIT, seconds.to_i64())
+        .SlowmodeWait { seconds } => (BB_RPC_ERROR_SLOWMODE_WAIT, seconds.to_i64())
+        .AuthKeyUnregistered => (BB_RPC_ERROR_AUTH_KEY_UNREGISTERED, 0i64)
+    }
+}
+
+priv fn materialize_event(move ev: SessionEvent, raw_errors: [RawRpcError], mut raw_idx: u64) -> CEvent {
+    let info = empty_event_info()
+    let payload: Vec<u8> = []
+    match move ev {
+        .Result { request_id, body } => {
+            info.kind = BB_EVENT_RESULT
+            info.request_id = request_id
+            info.payload_len = body.len()
+            payload = move body
+        }
+        .Error { request_id, error } => {
+            let (ek, val) = rpc_error_meta(error)
+            info.kind = BB_EVENT_RPC_ERROR
+            info.error_kind = ek
+            info.request_id = request_id
+            info.value = val
+            if raw_idx < raw_errors.len() {
+                info.code = raw_errors[raw_idx].code
+                payload = std.bytes.of_str(raw_errors[raw_idx].message)
+                raw_idx += 1
+            }
+            info.payload_len = payload.len()
+        }
+        .Resend { request_id, code } => {
+            info.kind = BB_EVENT_RESEND
+            info.request_id = request_id
+            info.code = code
+        }
+        .BadMessage { request_id, code } => {
+            info.kind = BB_EVENT_BAD_MESSAGE
+            info.request_id = request_id
+            info.code = code
+        }
+        .Acknowledged { ids } => {
+            let buf = std.bytes.Bytes.with_capacity(ids.len() * 8)
+            for id in ids {
+                buf.push_u64_le(id)
+            }
+            info.kind = BB_EVENT_ACKNOWLEDGED
+            info.count = ids.len().to_u32()
+            payload = std.bytes.Bytes.into_vec(move buf)
+            info.payload_len = payload.len()
+        }
+        .NewSession { first_id, unique_id, salt } => {
+            info.kind = BB_EVENT_NEW_SESSION
+            info.message_id = first_id
+            info.unique_id = unique_id
+            info.salt = salt
+        }
+        .FutureSalts { request_id, now, salts } => {
+            let buf = std.bytes.Bytes.with_capacity(salts.len() * 16)
+            for s in salts {
+                buf.push_u32_le(s.since.to_u32())
+                buf.push_u32_le(s.until.to_u32())
+                buf.push_u64_le(s.salt.to_u64())
+            }
+            info.kind = BB_EVENT_FUTURE_SALTS
+            info.request_id = request_id
+            info.code = now
+            info.count = salts.len().to_u32()
+            payload = std.bytes.Bytes.into_vec(move buf)
+            info.payload_len = payload.len()
+        }
+        .Ping { id, ping_id, disconnect_delay } => {
+            info.kind = BB_EVENT_PING
+            info.message_id = id
+            info.ping_id = ping_id
+            if disconnect_delay is .Some(d) {
+                info.flags = BB_EVENT_HAS_DELAY
+                info.disconnect_delay_s = d
+            }
+        }
+        .Pong { request_id, ping_id } => {
+            info.kind = BB_EVENT_PONG
+            info.request_id = request_id
+            info.ping_id = ping_id
+        }
+        .Message { id, body } => {
+            info.kind = BB_EVENT_MESSAGE
+            info.message_id = id
+            info.payload_len = body.len()
+            payload = move body
+        }
+    }
+    CEvent { info: info, payload: move payload }
+}
+
+priv fn session_pack_request_impl(
+    session: u64,
+    now_unix_ns: i64,
+    body: [u8],
+    mut out: [u8],
+    mut written: u64,
+    mut request_id: u64,
+) -> i32 needs { LibCrypto, std.sys.Random, std.sys.Clock } {
+    written = 0
+    request_id = 0
+    if now_unix_ns < 0i64 || body.len() < 4 || body.len() % 4 != 0 || body.len() > DEFAULT_MAX_PAYLOAD - 1080 {
+        return BB_E_ARG
+    }
+    match move std.hot.try_box_claim<CSession>(session) {
+        .Claimed(s) => {
+            let rc: i32 = match resolve_wall_ns(now_unix_ns, s.mtp.clock_offset_ns) {
+                .None => BB_E_ARG
+                .Some(wall_ns) => {
+                    let preflight: Result<u64, i32> = try {
+                        Result.Ok(mtp_preflight_pack_request(s.mtp, body, wall_ns)?)
+                    } catch {
+                        SessionError.InvalidBodyLength => Result.Err(BB_E_ARG)
+                        SessionError.SequenceExhausted => Result.Err(BB_E_LIMIT)
+                        SessionError.InvalidEntropy => Result.Err(BB_E_CRYPTO)
+                        SessionError.InvalidPadding | SessionError.WrongSession | SessionError.BadMessageId | SessionError.Replay => Result.Err(BB_E_PROTOCOL)
+                        ServiceError.AckQueueFull => Result.Err(BB_E_LIMIT)
+                        ServiceError.UnknownRequest { .. } | ServiceError.InvalidReference | ServiceError.InvalidSequence | ServiceError.InvalidSalt => Result.Err(BB_E_PROTOCOL)
+                    }
+                    match preflight {
+                        .Err(err_rc) => err_rc
+                        .Ok(bound) => if out.len() < bound {
+                            written = bound
+                            BB_E_SMALL_BUF
+                        } else {
+                            let pkt = std.bytes.Bytes.with_capacity(bound)
+                            defer pkt.zeroize()
+                            try {
+                                let rid = s.mtp.pack_request_at(body, wall_ns, mut pkt)?
+                                for i in 0..pkt.len() {
+                                    out[i] = pkt.byte(i)
+                                }
+                                written = pkt.len()
+                                request_id = rid
+                                BB_OK
+                            } catch {
+                                CryptoError.InvalidLength => BB_E_ARG
+                                CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch => BB_E_AUTH
+                                CryptoError.Backend => BB_E_CRYPTO
+                                SessionError.InvalidBodyLength => BB_E_ARG
+                                SessionError.SequenceExhausted => BB_E_LIMIT
+                                SessionError.InvalidEntropy => BB_E_CRYPTO
+                                SessionError.InvalidPadding | SessionError.WrongSession | SessionError.BadMessageId | SessionError.Replay => BB_E_PROTOCOL
+                                std.os.Errno { .. } => BB_E_CRYPTO
+                            }
+                        }
+                    }
+                }
+            }
+            std.hot.box_put(session, move s)
+            rc
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Creates an encrypted MTProto 2.0 session with a fresh random `session_id` by cloning `key` inside C
+/// storage. `key` remains valid and independent; callers still release `key` with `blueblood_key_free`.
+@export("blueblood_session_new")
+pub fn blueblood_session_new(key: u64, salt: i64, time_offset_s: i64, mut session: u64) -> i32 {
+    session = 0
+    if time_offset_s < -MAX_TIME_OFFSET_S || time_offset_s > MAX_TIME_OFFSET_S {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live } {
+        let cloned: Result<AuthKey, i32> = match move std.hot.try_box_claim<AuthKey>(key) {
+            .Claimed(k) => {
+                let res = try k.clone_key()
+                std.hot.box_put(key, move k)
+                match move res {
+                    .Ok(ak) => .Ok(move ak)
+                    .Err(e) => .Err(status_of(e))
+                }
+            }
+            .Busy => .Err(BB_E_BUSY)
+            .Invalid => .Err(BB_E_HANDLE)
+        }
+        let ak = match move cloned {
+            .Ok(v) => move v
+            .Err(rc) => return rc
+        }
+        let made: Option<EncryptedMtp> = try EncryptedMtp.new(move ak, salt)
+        match move made {
+            .Some(mtp) => {
+                mtp.clock_offset_ns = time_offset_s * 1_000_000_000i64
+                let cs = CSession {
+                    mtp: move mtp,
+                    events: [],
+                    event_head: 0,
+                    queued_bytes: 0,
+                }
+                match move std.hot.try_box_new_shared(move cs) {
+                    .Ok(h) => {
+                        session = h
+                        BB_OK
+                    }
+                    .Err(back) => {
+                        CSession.close(move back)
+                        BB_E_LIMIT
+                    }
+                }
+            }
+            .None => BB_E_CRYPTO
+        }
+    }
+}
+
+/// Reads non-secret session metadata (`session_id`, `salt`, `time_offset_s`) and queue counts.
+@export("blueblood_session_info")
+pub fn blueblood_session_info(session: u64, mut info: SessionInfo) -> i32 {
+    info = empty_session_info()
+    match move std.hot.try_box_claim<CSession>(session) {
+        .Claimed(s) => {
+            info = SessionInfo {
+                session_id: s.mtp.session_id,
+                salt: s.mtp.salt,
+                time_offset_s: s.mtp.clock_offset_ns / 1_000_000_000i64,
+                in_flight: s.mtp.in_flight_count(),
+                pending_acks: s.mtp.pending_acks(),
+                pending_events: s.pending_events(),
+            }
+            std.hot.box_put(session, move s)
+            BB_OK
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Packs and encrypts one TL request (piggybacking pending ACKs when present).
+/// `now_unix_ns`: 0 uses the system clock; positive values supply explicit Unix wall-clock nanoseconds.
+/// On `BB_E_SMALL_BUF`, `written` receives a guaranteed-sufficient capacity and zero state changes.
+@export("blueblood_session_pack_request")
+pub fn blueblood_session_pack_request(
+    session: u64,
+    now_unix_ns: i64,
+    body: [u8],
+    mut out: [u8],
+    mut written: u64,
+    mut request_id: u64,
+) -> i32 {
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        session_pack_request_impl(session, now_unix_ns, body, mut out, mut written, mut request_id)
+    }
+}
+
+/// Packs an encrypted `ping` (`disconnect_delay_s == 0`) or `ping_delay_disconnect` (`disconnect_delay_s > 0`).
+@export("blueblood_session_pack_ping")
+pub fn blueblood_session_pack_ping(
+    session: u64,
+    now_unix_ns: i64,
+    ping_id: i64,
+    disconnect_delay_s: i32,
+    mut out: [u8],
+    mut written: u64,
+    mut request_id: u64,
+) -> i32 {
+    written = 0
+    request_id = 0
+    if disconnect_delay_s < 0 {
+        return BB_E_ARG
+    }
+    let body = std.bytes.Bytes.with_capacity(16)
+    if disconnect_delay_s == 0 {
+        body.push_u32_le(CID_PING)
+        body.push_u64_le(ping_id.to_u64())
+    } else {
+        body.push_u32_le(CID_PING_DELAY_DISCONNECT)
+        body.push_u64_le(ping_id.to_u64())
+        body.push_u32_le(disconnect_delay_s.to_u32())
+    }
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        session_pack_request_impl(session, now_unix_ns, body.view_of(), mut out, mut written, mut request_id)
+    }
+}
+
+/// Packs an encrypted standalone `pong` reply to a server-initiated `Ping` event.
+@export("blueblood_session_pack_pong")
+pub fn blueblood_session_pack_pong(
+    session: u64,
+    now_unix_ns: i64,
+    server_msg_id: u64,
+    ping_id: i64,
+    mut out: [u8],
+    mut written: u64,
+) -> i32 {
+    written = 0
+    if now_unix_ns < 0i64 {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        match move std.hot.try_box_claim<CSession>(session) {
+            .Claimed(s) => {
+                let rc: i32 = match resolve_wall_ns(now_unix_ns, s.mtp.clock_offset_ns) {
+                    .None => BB_E_ARG
+                    .Some(wall_ns) => match try mtp_preflight_pack_pong(s.mtp, wall_ns) {
+                        .Err(e) => session_pack_status(e)
+                        .Ok(bound) => if out.len() < bound {
+                            written = bound
+                            BB_E_SMALL_BUF
+                        } else {
+                            let pkt = std.bytes.Bytes.with_capacity(bound)
+                            defer pkt.zeroize()
+                            try {
+                                s.mtp.pack_pong_at(server_msg_id, ping_id, wall_ns, mut pkt)?
+                                for i in 0..pkt.len() {
+                                    out[i] = pkt.byte(i)
+                                }
+                                written = pkt.len()
+                                BB_OK
+                            } catch {
+                                CryptoError.InvalidLength => BB_E_ARG
+                                CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch => BB_E_AUTH
+                                CryptoError.Backend => BB_E_CRYPTO
+                                SessionError.InvalidBodyLength => BB_E_ARG
+                                SessionError.SequenceExhausted => BB_E_LIMIT
+                                SessionError.InvalidEntropy => BB_E_CRYPTO
+                                SessionError.InvalidPadding | SessionError.WrongSession | SessionError.BadMessageId | SessionError.Replay => BB_E_PROTOCOL
+                                std.os.Errno { .. } => BB_E_CRYPTO
+                            }
+                        }
+                    }
+                }
+                std.hot.box_put(session, move s)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Packs pending acknowledgements into a standalone encrypted `msgs_ack` packet.
+/// Returns `BB_EMPTY` when no acknowledgements are pending.
+@export("blueblood_session_pack_acks")
+pub fn blueblood_session_pack_acks(
+    session: u64,
+    now_unix_ns: i64,
+    mut out: [u8],
+    mut written: u64,
+) -> i32 {
+    written = 0
+    if now_unix_ns < 0i64 {
+        return BB_E_ARG
+    }
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        match move std.hot.try_box_claim<CSession>(session) {
+            .Claimed(s) => {
+                let rc: i32 = match resolve_wall_ns(now_unix_ns, s.mtp.clock_offset_ns) {
+                    .None => BB_E_ARG
+                    .Some(wall_ns) => match try mtp_preflight_flush_acks(s.mtp, wall_ns) {
+                        .Err(e) => session_pack_status(e)
+                        .Ok(bound) => if bound == 0 {
+                            BB_EMPTY
+                        } else if out.len() < bound {
+                            written = bound
+                            BB_E_SMALL_BUF
+                        } else {
+                            let pkt = std.bytes.Bytes.with_capacity(bound)
+                            defer pkt.zeroize()
+                            try {
+                                let flushed = s.mtp.flush_acks_at(wall_ns, mut pkt)?
+                                if !flushed {
+                                    BB_EMPTY
+                                } else {
+                                    for i in 0..pkt.len() {
+                                        out[i] = pkt.byte(i)
+                                    }
+                                    written = pkt.len()
+                                    BB_OK
+                                }
+                            } catch {
+                                CryptoError.InvalidLength => BB_E_ARG
+                                CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch => BB_E_AUTH
+                                CryptoError.Backend => BB_E_CRYPTO
+                                SessionError.InvalidBodyLength => BB_E_ARG
+                                SessionError.SequenceExhausted => BB_E_LIMIT
+                                SessionError.InvalidEntropy => BB_E_CRYPTO
+                                SessionError.InvalidPadding | SessionError.WrongSession | SessionError.BadMessageId | SessionError.Replay => BB_E_PROTOCOL
+                                std.os.Errno { .. } => BB_E_CRYPTO
+                            }
+                        }
+                    }
+                }
+                std.hot.box_put(session, move s)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Authenticates, decrypts, and dispatches one incoming encrypted MTProto 2.0 packet into the session's
+/// event queue. `packet` is never mutated. Returns `BB_E_LIMIT` without committing state if the event
+/// queue (4096 events / 32 MiB) or the 4096-entry ACK queue would overflow: inspect
+/// `blueblood_session_info`, drain `blueblood_session_next_event` and/or flush ACKs with
+/// `blueblood_session_pack_acks`, then retry the same packet.
+@export("blueblood_session_receive")
+pub fn blueblood_session_receive(session: u64, now_unix_ns: i64, packet: [u8]) -> i32 {
+    if now_unix_ns < 0i64 {
+        return BB_E_ARG
+    }
+    if packet.len() < 40 || packet.len() > DEFAULT_MAX_PAYLOAD || (packet.len() - 24) % 16 != 0 {
+        return BB_E_PROTOCOL
+    }
+    provide { LibCrypto, std.sys.Clock.Live } {
+        match move std.hot.try_box_claim<CSession>(session) {
+            .Claimed(s) => {
+                let rc: i32 = if s.pending_events() >= MAX_QUEUED_EVENTS || s.queued_bytes >= MAX_QUEUED_BYTES {
+                    BB_E_LIMIT
+                } else {
+                    match resolve_wall_ns(now_unix_ns, s.mtp.clock_offset_ns) {
+                        .None => BB_E_ARG
+                        .Some(wall_ns) => {
+                            let rem_events = MAX_QUEUED_EVENTS - s.pending_events()
+                            let rem_bytes = MAX_QUEUED_BYTES - s.queued_bytes
+                            let scratch = std.bytes.Bytes.with_capacity(packet.len())
+                            defer scratch.zeroize()
+                            scratch.push_bytes(packet)
+                            let plen = scratch.len()
+                            try {
+                                match move mtp_receive_detailed_at(mut s.mtp, mut scratch.slice_mut(0, plen), wall_ns, rem_events, rem_bytes)? {
+                                    .None => BB_E_LIMIT
+                                    .Some((events, raw_errors)) => {
+                                        let raw_idx: u64 = 0
+                                        for ev in move events {
+                                            let ce = materialize_event(move ev, raw_errors, mut raw_idx)
+                                            s.queued_bytes += ce.payload.len()
+                                            s.events.push(move ce)
+                                        }
+                                        BB_OK
+                                    }
+                                }
+                            } catch {
+                                CryptoError.InvalidLength => BB_E_PROTOCOL
+                                CryptoError.AuthKeyMismatch | CryptoError.MessageKeyMismatch => BB_E_AUTH
+                                CryptoError.Backend => BB_E_CRYPTO
+                                SessionError.Replay | SessionError.WrongSession => BB_E_STALE
+                                SessionError.SequenceExhausted => BB_E_LIMIT
+                                SessionError.InvalidEntropy => BB_E_CRYPTO
+                                SessionError.InvalidBodyLength | SessionError.InvalidPadding | SessionError.BadMessageId => BB_E_PROTOCOL
+                                ServiceError.AckQueueFull => BB_E_LIMIT
+                                ServiceError.UnknownRequest { .. }
+                                | ServiceError.InvalidReference
+                                | ServiceError.InvalidSequence
+                                | ServiceError.InvalidSalt => BB_E_PROTOCOL
+                                TlError.UnexpectedEof
+                                | TlError.UnexpectedConstructor { .. }
+                                | TlError.InvalidBytesHeader { .. }
+                                | TlError.BytesTooLarge { .. }
+                                | TlError.CountExceedsRemaining { .. }
+                                | TlError.CountExceedsLimit { .. }
+                                | TlError.DepthExceeded { .. }
+                                | TlError.GzipDepthExceeded { .. }
+                                | TlError.NestedContainer
+                                | TlError.DecompressFailed
+                                | TlError.BadUtf8
+                                | TlError.ExpectedTrue
+                                | TlError.InconsistentFlags { .. }
+                                | TlError.InvalidRawObject { .. }
+                                | TlError.InvalidBodySize { .. }
+                                | TlError.TrailingBytes { .. } => BB_E_PROTOCOL
+                            }
+                        }
+                    }
+                }
+                std.hot.box_put(session, move s)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Pops the oldest queued event into `event` and copies its variable payload (if any) into `payload`.
+/// Returns `BB_EMPTY` when no events are queued. On `BB_E_SMALL_BUF`, `event` is populated (including
+/// exact `payload_len`) and the event stays at the head of the queue for a retry with a larger buffer.
+@export("blueblood_session_next_event")
+pub fn blueblood_session_next_event(session: u64, mut event: SessionEventInfo, mut payload: [u8]) -> i32 {
+    event = empty_event_info()
+    match move std.hot.try_box_claim<CSession>(session) {
+        .Claimed(s) => {
+            let rc: i32 = if s.event_head >= s.events.len() {
+                s.events.clear()
+                s.event_head = 0
+                s.queued_bytes = 0
+                BB_EMPTY
+            } else {
+                let need = s.events[s.event_head].payload.len()
+                event = s.events[s.event_head].info.clone()
+                if payload.len() < need {
+                    BB_E_SMALL_BUF
+                } else {
+                    for i in 0..need {
+                        payload[i] = s.events[s.event_head].payload[i]
+                    }
+                    s.events[s.event_head].payload = []
+                    s.queued_bytes -= need
+                    s.event_head += 1
+                    if s.event_head >= s.events.len() {
+                        s.events.clear()
+                        s.event_head = 0
+                        s.queued_bytes = 0
+                    } else if s.event_head >= 64 && s.event_head * 2 >= s.events.len() {
+                        let old = std.mem.replace(mut s.events, [])
+                        let kept = Vec.with_capacity<CEvent>(old.len() - s.event_head)
+                        let idx: u64 = 0
+                        for item in move old {
+                            if idx >= s.event_head {
+                                kept.push(move item)
+                            }
+                            idx += 1
+                        }
+                        s.events = move kept
+                        s.event_head = 0
+                    }
+                    BB_OK
+                }
+            }
+            std.hot.box_put(session, move s)
+            rc
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Stops tracking `request_id` as in-flight so late replies are dropped cleanly.
+/// Returns `BB_OK` if removed, or `BB_EMPTY` if `request_id` was not in flight.
+@export("blueblood_session_forget_request")
+pub fn blueblood_session_forget_request(session: u64, request_id: u64) -> i32 {
+    match move std.hot.try_box_claim<CSession>(session) {
+        .Claimed(s) => {
+            let removed = s.mtp.forget_request(request_id)
+            std.hot.box_put(session, move s)
+            if removed { BB_OK } else { BB_EMPTY }
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Queries whether `request_id` is currently tracked as in flight (`present` receives 1 or 0).
+@export("blueblood_session_in_flight")
+pub fn blueblood_session_in_flight(session: u64, request_id: u64, mut present: u32) -> i32 {
+    present = 0u32
+    match move std.hot.try_box_claim<CSession>(session) {
+        .Claimed(s) => {
+            present = if s.mtp.in_flight(request_id) { 1u32 } else { 0u32 }
+            std.hot.box_put(session, move s)
+            BB_OK
+        }
+        .Busy => BB_E_BUSY
+        .Invalid => BB_E_HANDLE
+    }
+}
+
+/// Rotates to a fresh random `session_id` (e.g. after `BadMessage` 32/33), clearing counters, replay
+/// window, pending ACKs, and in-flight tracking while keeping the auth key, salts, clock offset,
+/// and any already-queued events.
+@export("blueblood_session_renew")
+pub fn blueblood_session_renew(session: u64) -> i32 {
+    provide { std.sys.Random.Live } {
+        match move std.hot.try_box_claim<CSession>(session) {
+            .Claimed(s) => {
+                let rc = try {
+                    s.mtp.renew_session()?
+                    BB_OK
+                } catch {
+                    std.os.Errno { .. } => BB_E_CRYPTO
+                    SessionError.InvalidBodyLength => BB_E_ARG
+                    SessionError.SequenceExhausted => BB_E_LIMIT
+                    SessionError.InvalidEntropy => BB_E_CRYPTO
+                    SessionError.InvalidPadding | SessionError.WrongSession | SessionError.BadMessageId | SessionError.Replay => BB_E_PROTOCOL
+                }
+                std.hot.box_put(session, move s)
+                rc
+            }
+            .Busy => BB_E_BUSY
+            .Invalid => BB_E_HANDLE
+        }
+    }
+}
+
+/// Releases a session handle, discarding queued events and cleansing its cloned `AuthKey`.
+@export("blueblood_session_free")
+pub fn blueblood_session_free(session: u64) -> i32 {
+    provide { LibCrypto } {
+        match move std.hot.try_box_into_inner<CSession>(session) {
+            .Some(s) => {
+                CSession.close(move s)
+                BB_OK
+            }
+            .None => match move std.hot.try_box_claim<CSession>(session) {
+                .Claimed(s) => {
+                    std.hot.box_put(session, move s)
+                    BB_E_BUSY
+                }
+                .Busy => BB_E_BUSY
+                .Invalid => BB_E_HANDLE
+            }
+        }
+    }
+}
+
 test "C-ABI dh_modexp pads its output, reduces oversized bases, handles zero edge cases, and rejects bad moduli" {
     provide { LibCrypto } {
         // 4^13 mod 497 = 445
@@ -531,5 +1824,197 @@ test "C-ABI handles, key_id, seal/open round-trip, tamper zeroing, and stale han
         assert blueblood_key_free(h) == BB_OK
         assert blueblood_key_free(h) == BB_E_HANDLE
         assert blueblood_open(h, .ServerToClient, mk, mut body) == BB_E_HANDLE
+    }
+}
+
+test "C-ABI key export/import round-trips and refuses tamper and newer epochs" {
+    provide { LibCrypto, std.sys.Random.Live } {
+        let raw: [u8; 256] = [0x42u8; 256]
+        let wrap: [u8; 32] = [0x11u8; 32]
+        let k1 = blueblood_key_new(raw)
+        assert k1 != 0u64
+
+        let kid1: [u8; 8] = [0u8; 8]
+        assert blueblood_key_id(k1, mut kid1) == BB_OK
+        let n: u64 = 0
+        let blob: [u8; 292] = [0u8; 292]
+        assert blueblood_key_export(k1, wrap, mut blob, mut n) == BB_OK && n == KEY_BLOB_LEN
+        let k2: u64 = 0
+        assert blueblood_key_import(wrap, blob, mut k2) == BB_OK && k2 != 0u64
+        let kid2: [u8; 8] = [0u8; 8]
+        assert blueblood_key_id(k2, mut kid2) == BB_OK && std.crypto.ct_eq(kid1, kid2)
+
+        let k_bad: u64 = 99
+        let tampered = blob
+        tampered[40] = tampered[40] ^ 1u8
+        assert blueblood_key_import(wrap, tampered, mut k_bad) == BB_E_AUTH && k_bad == 0u64
+        let newer: [u8; 16] = [0x42u8, 0x42u8, 0x41u8, 0x4bu8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert blueblood_key_import(wrap, newer, mut k_bad) == BB_E_NEWER && k_bad == 0u64
+
+        assert blueblood_key_free(k1) == BB_OK
+        assert blueblood_key_free(k2) == BB_OK
+    }
+}
+
+test "C-ABI transport obfuscation, lossless small-buf retry, Full sequence, and status codes" {
+    provide { LibCrypto, std.sys.Random.Live } {
+        // Reject invalid kind/flags/Full+obfuscated/misaligned cap
+        let bad_t: u64 = 0
+        assert blueblood_transport_new(99u32, 0u32, 0, mut bad_t) == BB_E_ARG && bad_t == 0u64
+        assert blueblood_transport_new(BB_TRANSPORT_FULL, BB_TRANSPORT_OBFUSCATED, 0, mut bad_t) == BB_E_ARG
+        assert blueblood_transport_new(BB_TRANSPORT_INTERMEDIATE, 2u32, 0, mut bad_t) == BB_E_ARG
+        assert blueblood_transport_new(BB_TRANSPORT_INTERMEDIATE, 0u32, 5, mut bad_t) == BB_E_ARG
+
+        // Obfuscated Intermediate round-trip against Blood's peer-side accept_obfuscated_header
+        let t: u64 = 0
+        assert blueblood_transport_new(BB_TRANSPORT_INTERMEDIATE, BB_TRANSPORT_OBFUSCATED, 0, mut t) == BB_OK
+        let p1: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let p2: [u8; 8] = [9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let n: u64 = 0
+        let tiny: [u8; 75] = [0xeeu8; 75]
+        // First obfuscated Intermediate frame needs 64 (preamble) + 4 (len) + 8 (payload) = 76 bytes
+        assert blueblood_transport_pack(t, p1, mut tiny, mut n) == BB_E_SMALL_BUF && n == 76
+        assert tiny[0] == 0xeeu8
+        let wire1: [u8; 76] = [0u8; 76]
+        assert blueblood_transport_pack(t, p1, mut wire1, mut n) == BB_OK && n == 76
+        // Second frame needs only 4 + 8 = 12 bytes
+        let wire2: [u8; 12] = [0u8; 12]
+        assert blueblood_transport_pack(t, p2, mut wire2, mut n) == BB_OK && n == 12
+
+        // Peer accepts 64-byte header and decrypts both frames cleanly
+        let hdr_copy: [u8; 64] = [0u8; 64]
+        for i in 0..64 { hdr_copy[i] = wire1[i] }
+        let peer = accept_obfuscated_header(mut hdr_copy)?
+        defer ObfuscatedTransport.close(move peer)
+        assert peer.kind == .Intermediate
+        let f1: [u8; 12] = [0u8; 12]
+        for i in 0..12 { f1[i] = wire1[64 + i] }
+        peer.decrypt_chunk(mut f1)?
+        let sp1 = IntermediateTransport.unpack(f1)?
+        assert f1[sp1.start] == 1u8 && f1[sp1.end - 1] == 8u8
+        peer.decrypt_chunk(mut wire2)?
+        let sp2 = IntermediateTransport.unpack(wire2)?
+        assert wire2[sp2.start] == 9u8 && wire2[sp2.end - 1] == 16u8
+
+        // Server sends encrypted frame + encrypted -429 status back to C-ABI transport
+        let srv_bytes = std.bytes.Bytes.new()
+        let srv_tr = IntermediateTransport { init: true }
+        srv_tr.pack_into(p2, mut srv_bytes)
+        let st_pay: [u8; 4] = [0x53u8, 0xfeu8, 0xffu8, 0xffu8] // -429 LE
+        srv_tr.pack_into(st_pay, mut srv_bytes)
+        let srv_len = srv_bytes.len()
+        peer.encrypt_chunk(mut srv_bytes.slice_mut(0, srv_len))?
+        let consumed: u64 = 0
+        assert blueblood_transport_feed(t, srv_bytes.view_of(), mut consumed) == BB_OK && consumed == srv_len
+
+        // Good frame arrives before -429, including small-buf retry
+        let out_short: [u8; 4] = [0u8; 4]
+        let st: i32 = 0
+        assert blueblood_transport_next_frame(t, mut out_short, mut n, mut st) == BB_E_SMALL_BUF && n == 8 && st == 0
+        let out8: [u8; 8] = [0u8; 8]
+        assert blueblood_transport_next_frame(t, mut out8, mut n, mut st) == BB_OK && n == 8 && st == 0
+        assert out8[0] == 9u8 && out8[7] == 16u8
+        // Now -429 surfaces and is sticky
+        assert blueblood_transport_next_frame(t, mut out8, mut n, mut st) == BB_E_TRANSPORT && st == -429i32
+        assert blueblood_transport_next_frame(t, mut out8, mut n, mut st) == BB_E_TRANSPORT && st == -429i32
+        assert blueblood_transport_pack(t, p1, mut wire1, mut n) == BB_E_TRANSPORT
+        assert blueblood_transport_free(t) == BB_OK
+
+        // Full transport: small-buf retry on frame 1 must preserve recv_seq for frame 2
+        let tf: u64 = 0
+        assert blueblood_transport_new(BB_TRANSPORT_FULL, 0u32, 0, mut tf) == BB_OK
+        let fw1: [u8; 20] = [0u8; 20]
+        let fw2: [u8; 20] = [0u8; 20]
+        assert blueblood_transport_pack(tf, p1, mut fw1, mut n) == BB_OK && n == 20
+        assert blueblood_transport_pack(tf, p2, mut fw2, mut n) == BB_OK && n == 20
+        assert blueblood_transport_feed(tf, fw1, mut consumed) == BB_OK && consumed == 20
+        assert blueblood_transport_feed(tf, fw2, mut consumed) == BB_OK && consumed == 20
+        assert blueblood_transport_next_frame(tf, mut out_short, mut n, mut st) == BB_E_SMALL_BUF && n == 8
+        assert blueblood_transport_next_frame(tf, mut out8, mut n, mut st) == BB_OK && n == 8 && out8[0] == 1u8
+        assert blueblood_transport_next_frame(tf, mut out8, mut n, mut st) == BB_OK && n == 8 && out8[0] == 9u8
+        assert blueblood_transport_next_frame(tf, mut out8, mut n, mut st) == BB_EMPTY
+        assert blueblood_transport_free(tf) == BB_OK
+    }
+}
+
+test "C-ABI session lifecycle, deterministic busy, lossless small-buf retry, and raw RPC errors" {
+    provide { LibCrypto, std.sys.Random.Live, std.sys.Clock.Live } {
+        let raw: [u8; 256] = [0x55u8; 256]
+        let k = blueblood_key_new(raw)
+        assert k != 0u64
+        let srv_ak = AuthKey.from_bytes(raw)?
+        defer AuthKey.close(move srv_ak)
+
+        let s1: u64 = 0
+        let s2: u64 = 0
+        assert blueblood_session_new(k, 0x1234i64, 0i64, mut s1) == BB_OK
+        assert blueblood_session_new(k, 0x5678i64, 0i64, mut s2) == BB_OK
+        // Free original key while both sessions remain alive and independent
+        assert blueblood_key_free(k) == BB_OK
+
+        // Deterministic BB_E_BUSY test using an explicit Blood-side claim
+        match move std.hot.try_box_claim<CSession>(s1) {
+            .Claimed(held) => {
+                let busy_info = empty_session_info()
+                assert blueblood_session_info(s1, mut busy_info) == BB_E_BUSY
+                assert blueblood_session_free(s1) == BB_E_BUSY
+                std.hot.box_put(s1, move held)
+            }
+            .Busy | .Invalid => assert false
+        }
+
+        let info = empty_session_info()
+        assert blueblood_session_info(s1, mut info) == BB_OK
+        assert info.salt == 0x1234i64 && info.in_flight == 0 && info.pending_acks == 0 && info.pending_events == 0
+
+        let now_ns: i64 = 1_750_000_000_000_000_000i64
+        let req_body: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+        let empty: [u8; 0] = []
+        let n: u64 = 0
+        let rid: u64 = 0
+        // Probe bound -> BB_E_SMALL_BUF without changing in_flight
+        assert blueblood_session_pack_request(s1, now_ns, req_body, mut empty, mut n, mut rid) == BB_E_SMALL_BUF
+        assert n == 1088 && rid == 0
+        assert blueblood_session_info(s1, mut info) == BB_OK && info.in_flight == 0
+
+        let pkt_buf = Vec.filled<u8>(n, 0u8)
+        assert blueblood_session_pack_request(s1, now_ns, req_body, mut pkt_buf, mut n, mut rid) == BB_OK
+        assert rid != 0u64 && n >= 64 && n <= 1088
+        let present: u32 = 0
+        assert blueblood_session_in_flight(s1, rid, mut present) == BB_OK && present == 1u32
+
+        // Server sends rpc_result wrapping rpc_error(420, "FLOOD_WAIT_5")
+        let rpc_err = std.bytes.Bytes.new()
+        rpc_err.push_u32_le(CID_RPC_RESULT)
+        rpc_err.push_u64_le(rid)
+        rpc_err.push_u32_le(CID_RPC_ERROR)
+        rpc_err.push_u32_le(420u32)
+        write_tl_str(mut rpc_err, "FLOOD_WAIT_5")?
+        let srv_id: u64 = (1_750_000_001u64 << 32) | 1u64
+        let srv_pkt = server_message(mut srv_ak, info.session_id, info.salt, srv_id, 1i32, rpc_err.view_of())?
+        assert blueblood_session_receive(s1, now_ns, srv_pkt) == BB_OK
+        // Replaying the same server packet returns BB_E_STALE
+        assert blueblood_session_receive(s1, now_ns, srv_pkt) == BB_E_STALE
+
+        // Drain event with short buffer first -> lossless BB_E_SMALL_BUF
+        let ev = empty_event_info()
+        let short_msg: [u8; 4] = [0u8; 4]
+        assert blueblood_session_next_event(s1, mut ev, mut short_msg) == BB_E_SMALL_BUF
+        assert ev.kind == BB_EVENT_RPC_ERROR && ev.error_kind == BB_RPC_ERROR_FLOOD_WAIT && ev.code == 420 && ev.value == 5 && ev.payload_len == 12
+        let msg_buf: [u8; 12] = [0u8; 12]
+        assert blueblood_session_next_event(s1, mut ev, mut msg_buf) == BB_OK
+        assert ev.request_id == rid && std.text.from_utf8_slice(msg_buf)? == "FLOOD_WAIT_5"
+        assert blueblood_session_next_event(s1, mut ev, mut msg_buf) == BB_EMPTY
+
+        // Pending ACK from content-related rpc_result
+        assert blueblood_session_info(s1, mut info) == BB_OK && info.pending_acks == 1 && info.in_flight == 0
+        assert blueblood_session_pack_acks(s1, now_ns, mut empty, mut n) == BB_E_SMALL_BUF && n == 1100
+        let ack_buf = Vec.filled<u8>(n, 0u8)
+        assert blueblood_session_pack_acks(s1, now_ns, mut ack_buf, mut n) == BB_OK && n > 0
+        assert blueblood_session_pack_acks(s1, now_ns, mut ack_buf, mut n) == BB_EMPTY
+
+        assert blueblood_session_free(s1) == BB_OK
+        assert blueblood_session_free(s2) == BB_OK
+        assert blueblood_session_free(s1) == BB_E_HANDLE
     }
 }

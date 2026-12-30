@@ -101,6 +101,13 @@ bb_key *bb_key_new(const uint8_t *ak, size_t n, uint32_t force, uint8_t key_id[8
 
 uint32_t bb_key_kernel(const bb_key *k) { return k ? k->kernel : 0; }
 
+/* Internal clone for C-ABI sessions: copies key C-heap to C-heap with fresh EVP contexts. */
+__attribute__((visibility("hidden")))
+bb_key *bb_key_clone(const bb_key *src, uint8_t key_id[8], uint8_t aux_hash[8]) {
+    if (!src) return NULL;
+    return bb_key_new(src->auth_key, sizeof src->auth_key, src->kernel, key_id, aux_hash);
+}
+
 /* Only for the session store. The caller wipes its transient plaintext. */
 __attribute__((visibility("hidden")))
 int bb_store_key_bytes(const bb_key *k, uint8_t *out, size_t len) {
