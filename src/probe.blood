@@ -10,6 +10,8 @@ namespace blueblood
 
 priv const TEST_DC: i32 = 2
 priv const TEST_DC_IP: str = "149.154.167.40"
+priv const TEST_DC1_IP: str = "149.154.175.40"
+priv const TEST_DC3_IP: str = "149.154.175.117"
 /// Telegram reserves these numbers for tests. The next digit is the DC, repeated as the login code.
 priv const TEST_PHONE_PREFIX: str = "99966"
 priv const PROBE_NOTICE_WAIT_NS: u64 = 2_000_000_000
@@ -39,7 +41,11 @@ priv fn probe_config(creds: ProbeCredentials) -> ClientConfig {
     ClientConfig {
         api_id: creds.api_id, api_hash: creds.api_hash.clone(), system_version: "probe", app_version: "0.1.0",
         transport: .Intermediate, obfuscated: true, test_mode: true,
-        dc_endpoints: [DcEndpoint { dc_id: TEST_DC, ip: TEST_DC_IP, port: 443, is_v6: false, media_only: false, tcpo_only: false }],
+        dc_endpoints: [
+            DcEndpoint { dc_id: TEST_DC, ip: TEST_DC_IP, port: 443, is_v6: false, media_only: false, tcpo_only: false },
+            DcEndpoint { dc_id: 1, ip: TEST_DC1_IP, port: 80, is_v6: false, media_only: false, tcpo_only: false },
+            DcEndpoint { dc_id: 3, ip: TEST_DC3_IP, port: 443, is_v6: false, media_only: false, tcpo_only: false },
+        ],
     }
 }
 
@@ -130,6 +136,13 @@ priv fn run_probe_account() -> u8
     report("probe-test-account", line)
 }
 
+priv fn repeat_dc_digit(digit: str, count: i32) -> str {
+    let n: u64 = if count > 0 && count <= 16 { count.to_u64() } else { 5u64 }
+    let out = ""
+    for _ in 0..n { out = "$out$digit" }
+    out
+}
+
 /// Signs in, uses each part of the client once and signs out. Only Saved Messages is written to,
 /// and the one message sent there is deleted again.
 priv fn exercise_account(mut c: Client, notices: std.sync.Receiver<UpdateNotice>, login: ProbeLogin) -> str
@@ -138,7 +151,12 @@ priv fn exercise_account(mut c: Client, notices: std.sync.Receiver<UpdateNotice>
         .Bot { token } => { let _ = c.bot_sign_in(token)? }
         .Phone { number, code, password } => {
             let sent = c.request_login_code(number)?
-            match c.sign_in(sent, code)? {
+            let expected = if sent.code_length is .Some(n) && n > 0 && !code.is_empty() {
+                repeat_dc_digit(code[0..1].clone(), n)
+            } else {
+                code.clone()
+            }
+            match c.sign_in(sent, expected)? {
                 .Authorized { .. } => {}
                 .PasswordRequired => {
                     if password.is_empty() { fail .PasswordRequired }

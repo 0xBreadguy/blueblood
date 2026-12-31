@@ -75,4 +75,8 @@ test "probe credentials and logins are checked before use" {
     }
     let cfg = probe_config(ProbeCredentials { api_id: 17, api_hash: "x" })
     assert cfg.test_mode && cfg.dc_endpoints[0].ip == "149.154.167.40" && cfg.store_path.is_none()
+    assert repeat_dc_digit("2", 5) == "22222"
+    assert repeat_dc_digit("2", 6) == "222222"
+    assert repeat_dc_digit("1", 0) == "11111"
+    assert repeat_dc_digit("3", 99) == "33333"
 }

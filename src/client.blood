@@ -30,6 +30,7 @@ pub enum ClientError {
 pub struct LoginToken {
     pub phone: str
     pub phone_code_hash: str
+    pub code_length: Option<i32> = .None
 }
 
 /// Result of `Client.sign_in`.
@@ -499,6 +500,19 @@ priv fn default_code_settings() -> blueblood.tl.CodeSettings {
     }
 }
 
+priv fn sent_code_length(kind: blueblood.tl.AuthSentCodeType) -> Option<i32> {
+    match kind {
+        .AuthSentCodeTypeApp(t) => .Some(t.length)
+        .AuthSentCodeTypeSms(t) => .Some(t.length)
+        .AuthSentCodeTypeCall(t) => .Some(t.length)
+        .AuthSentCodeTypeMissedCall(t) => .Some(t.length)
+        .AuthSentCodeTypeEmailCode(t) => .Some(t.length)
+        .AuthSentCodeTypeFragmentSms(t) => .Some(t.length)
+        .AuthSentCodeTypeFirebaseSms(t) => .Some(t.length)
+        _ => .None
+    }
+}
+
 /// Requests a login code (`auth.sendCode`), transparently handling `PhoneMigrate`/`NetworkMigrate`
 /// via `Command.SetHome` and retrying on the target DC.
 pub fn Client.request_login_code(mut c: Client, phone: str) -> LoginToken fails { ClientError } {
@@ -512,7 +526,11 @@ pub fn Client.request_login_code(mut c: Client, phone: str) -> LoginToken fails 
     let raw = c.invoke_with_home_migrate(.Once, body)?
     let sent = decode_tl_body(raw) { mut cur, b => try blueblood.tl.AuthSendCode.decode_result(mut cur, b) }?
     match sent {
-        .AuthSentCodeData(d) => LoginToken { phone: phone.clone(), phone_code_hash: d.phone_code_hash }
+        .AuthSentCodeData(d) => LoginToken {
+            phone: phone.clone(),
+            phone_code_hash: d.phone_code_hash,
+            code_length: sent_code_length(d.r#type),
+        }
         .AuthSentCodePaymentRequired(p) => LoginToken { phone: phone.clone(), phone_code_hash: p.phone_code_hash }
         .AuthSentCodeSuccess(_) => fail .InvalidState { detail: "auth.sendCode returned AuthSentCodeSuccess" }
     }

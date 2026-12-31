@@ -655,7 +655,7 @@ test "Client.request_login_code handles PhoneMigrate -> SetHome retry, sign_in h
             let client = Client.attach(cmd_ch.sink(), test_client_config(), move peers, move updates)
             errdefer Client.close(move client)
             let token = client.request_login_code("+15550001111")?
-            assert token == LoginToken { phone: "+15550001111", phone_code_hash: "hash-dc4" }
+            assert token == LoginToken { phone: "+15550001111", phone_code_hash: "hash-dc4", code_length: .Some(5) }
             assert client.known_home_dc() == 4
 
             let outcome = client.sign_in(token, "12345")?

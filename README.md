@@ -352,7 +352,7 @@ export BLUEBLOOD_LIVE=1 BLUEBLOOD_API_ID=... BLUEBLOOD_API_HASH=...   # from htt
 BLUEBLOOD_TEST_PHONE=9996621234 ./blueblood probe-test-account        # one pass over the whole client
 ```
 
-`probe-test-account` accepts only Telegram's reserved `99966XYYYY` test numbers (test DCs 1–3), or a non-empty test server bot token in `BLUEBLOOD_TEST_BOT_TOKEN`. For phone accounts it writes a probe message to Saved Messages and makes a best-effort pass to delete it and log out.
+`probe-test-account` accepts only a non-empty test-server bot token in `BLUEBLOOD_TEST_BOT_TOKEN` or Telegram's reserved `99966XYYYY` test numbers (test DCs 1–3; note that Telegram disabled static `99966` login codes on its test DCs, so `BLUEBLOOD_TEST_BOT_TOKEN` is the working automated path). For phone accounts it writes a probe message to Saved Messages and makes a best-effort pass to delete it and log out.
 
 </details>
 
